@@ -1,5 +1,9 @@
 # AGENTS.md
 
+> **LOCAL FORK (branche `local/opti`, jamais poussée)** — ce fichier est une **référence upstream** ;
+> les règles qui nous lient sont `F:\Models\AGENTS.md` + les instructions de Goulwen.
+> Le contenu upstream ci-dessous reste une référence (hygiène licence, conventions).
+
 Version 0.2.42, engine 0.1.94. Shipped public model families include
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
 Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
