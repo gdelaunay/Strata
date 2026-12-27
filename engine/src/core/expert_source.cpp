@@ -3829,6 +3829,8 @@ void RouterLookahead::enable_stats(int64_t n_layers) {
     for (int64_t i = 0; i < n_layers; ++i) pstamp_[(size_t) i].store(0, std::memory_order_relaxed);
     pvote_.reset(new std::atomic<int32_t>[(size_t) (n_layers * kVoteN)]);
     for (int64_t i = 0; i < n_layers * kVoteN; ++i) pvote_[(size_t) i].store(0, std::memory_order_relaxed);
+    tmiss_.assign((size_t) n_layers, std::vector<uint64_t>((size_t) words_, 0));
+    tgen_.assign((size_t) n_layers, ~0ull);
     stats_on_ = true;
 }
 
@@ -3836,10 +3838,6 @@ void RouterLookahead::enable_stats(int64_t n_layers) {
 void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num) {
     if (!stats_on_ || layer < 1 || layer >= (int64_t) routers_.size()) return;
     ++st_layers_;
-    if (pstamp_[(size_t) layer].load(std::memory_order_acquire) != gen_.load(std::memory_order_relaxed) + 1) {
-        ++st_nopred_;
-        return;
-    }
     std::vector<uint64_t> act((size_t) words_, 0);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
@@ -3849,6 +3847,30 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
     uint64_t na = 0;
     for (int64_t w = 0; w < words_; ++w) na += (uint64_t) la_pc64(act[(size_t) w]);
+    {   // temporal locality (local fork goal C2): the previous window's miss set of this layer as
+        // a zero-cost predictor of this window's misses. Independent of the router prediction, so
+        // it is scored before the pstamp check and keeps its baseline across skipped predictions.
+        const uint64_t g = gen_.load(std::memory_order_relaxed);
+        std::vector<uint64_t>& prev = tmiss_[(size_t) layer];
+        if (tgen_[(size_t) layer] != ~0ull && tgen_[(size_t) layer] + 1 == g) {
+            uint64_t pred = 0, hit = 0;
+            for (int64_t w = 0; w < words_; ++w) {
+                const uint64_t pm = prev[(size_t) w];
+                pred += (uint64_t) la_pc64(pm);
+                hit += (uint64_t) la_pc64(pm & act[(size_t) w]);
+            }
+            st_tmiss_pred_ += pred;
+            st_tmiss_hit_ += hit;
+            st_tmiss_actual_ += na;
+            ++st_tmiss_n_;
+        }
+        prev = act;
+        tgen_[(size_t) layer] = g;
+    }
+    if (pstamp_[(size_t) layer].load(std::memory_order_acquire) != gen_.load(std::memory_order_relaxed) + 1) {
+        ++st_nopred_;
+        return;
+    }
     st_actual_ += na;
     {   // the vote-ranked top M (the experts most tokens predict) against the misses, and against the PCIe share
         static const int vm[3] = {4, 8, 12};
@@ -3912,6 +3934,11 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
                          st_vpred_[s] ? (double) st_vhit_[s] / (double) st_vpred_[s] : 0.0,
                          st_pch_ ? (double) st_pcov_[s] / (double) st_pch_ : 0.0,
                          scored ? (double) st_pch_ / (double) scored : 0.0);
+        if (st_tmiss_n_ > 0)   // temporal locality (local fork goal C2)
+            std::fprintf(stderr, " prev-window misses: %.2f/layer, covers %.3f of the misses (precision %.3f);",
+                         (double) st_tmiss_pred_ / (double) st_tmiss_n_,
+                         st_tmiss_actual_ ? (double) st_tmiss_hit_ / (double) st_tmiss_actual_ : 0.0,
+                         st_tmiss_pred_ ? (double) st_tmiss_hit_ / (double) st_tmiss_pred_ : 0.0);
         std::fprintf(stderr, "\n");
     }
 }

@@ -410,6 +410,12 @@ private:
              st_predhit_[3] = {0, 0, 0};
     uint64_t st_windows_ = 0;
     uint64_t st_vhit_[3] = {0, 0, 0}, st_vpred_[3] = {0, 0, 0}, st_pch_ = 0, st_pcov_[3] = {0, 0, 0};
+    // Temporal locality (local fork goal C2, STRATA_LOOKAHEAD_STATS): the previous window's miss
+    // set of a layer as a zero-cost predictor of the current window's misses. Scored in
+    // stats_score independently of the router prediction; printed in the same 100-window report.
+    std::vector<std::vector<uint64_t>> tmiss_;   // [layer][words]: last scored window's miss bitmask
+    std::vector<uint64_t> tgen_;                 // [layer]: gen_ when tmiss_ was stored (~0 = none)
+    uint64_t st_tmiss_pred_ = 0, st_tmiss_hit_ = 0, st_tmiss_actual_ = 0, st_tmiss_n_ = 0;
     static constexpr int kVoteN = 16;
 };
 
