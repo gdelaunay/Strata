@@ -1023,6 +1023,8 @@ Verifier::~Verifier() {
                 if (e) cudaGraphExecDestroy(e);
 #endif
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    if (ct_b_) { cudaEventDestroy(ct_b_); ct_b_ = nullptr; }
+    if (ct_e_) { cudaEventDestroy(ct_e_); ct_e_ = nullptr; }
 #ifdef STRATA_WITH_LOOP
     if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
 #endif
@@ -7999,27 +8001,27 @@ bool Verifier::commit(int n_keep, std::string& err) {
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
-        // next commit, when the pair has long completed); printed every 300 commits
-        static struct CommitTiming {
-            bool on = false, pending = false;
-            cudaEvent_t b = nullptr, e = nullptr;
-            double ms = 0;
-            int64_t n = 0;
-            CommitTiming() { const char* v = std::getenv("STRATA_COMMIT_TIMING"); on = v != nullptr && v[0] == '1'; }
-        } ct;
-        if (ct.on && ct.b == nullptr &&
-            (cudaEventCreate(&ct.b) != cudaSuccess || cudaEventCreate(&ct.e) != cudaSuccess)) { ct.on = false; (void) cudaGetLastError(); }
-        if (ct.on && ct.pending) {
-            float ms = 0;
-            if (cudaEventSynchronize(ct.e) == cudaSuccess && cudaEventElapsedTime(&ms, ct.b, ct.e) == cudaSuccess) { ct.ms += ms; ++ct.n; }
-            ct.pending = false;
-            if (ct.n > 0 && ct.n % 300 == 0)
-                std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
-                             (long long) ct.n);
+        // next commit, when the pair has long completed); printed every 300 commits. Per-verifier state (ct_* members):
+        // the original function-local static was shared by every Verifier, so in a layer split the two stages' events
+        // crossed devices and the engine died at warm-up (campaign C6, 2026-12-27).
+        if (!ct_init_) {
+            ct_init_ = true;
+            const char* v = std::getenv("STRATA_COMMIT_TIMING");
+            ct_on_ = v != nullptr && v[0] == '1';
         }
-        if (ct.on) cudaEventRecord(ct.b, cs_);
+        if (ct_on_ && ct_b_ == nullptr &&
+            (cudaEventCreate(&ct_b_) != cudaSuccess || cudaEventCreate(&ct_e_) != cudaSuccess)) { ct_on_ = false; (void) cudaGetLastError(); }
+        if (ct_on_ && ct_pending_) {
+            float ms = 0;
+            if (cudaEventSynchronize(ct_e_) == cudaSuccess && cudaEventElapsedTime(&ms, ct_b_, ct_e_) == cudaSuccess) { ct_ms_ += ms; ++ct_n_; }
+            ct_pending_ = false;
+            if (ct_n_ > 0 && ct_n_ % 300 == 0)
+                std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits (device %d)\n", ct_ms_ / (double) ct_n_,
+                             (long long) ct_n_, (int) device_);
+        }
+        if (ct_on_) cudaEventRecord(ct_b_, cs_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-        if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
+        if (ct_on_) { cudaEventRecord(ct_e_, cs_); ct_pending_ = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's

@@ -927,6 +927,15 @@ private:
     int64_t prof_windows_ = 0;
     std::vector<std::array<std::array<double, kProfPer>, 2>> prof_t_sum_;      // per window size T (1..kVerifyLongT), allocated lazily when profiling
     int64_t prof_t_win_[strata::kernels::kVerifyLongT + 1] = {};
+    // STRATA_COMMIT_TIMING=1 (mesure seule) : temps GPU du graphe de commit, ETAT PAR
+    // VERIFIER. Le static local de fonction d'origine etait partage par tous les
+    // Verifier : en layer split les events d'un device etaient utilises par l'autre
+    // stage et le moteur mourait au warm-up (« copy_i32_from_mapped launch: invalid
+    // resource handle », campagne C6 2026-12-27).
+    bool ct_init_ = false, ct_on_ = false, ct_pending_ = false;
+    cudaEvent_t ct_b_ = nullptr, ct_e_ = nullptr;
+    double ct_ms_ = 0;
+    int64_t ct_n_ = 0;
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
     int64_t rs_win_[strata::kernels::kVerifyLongT + 1] = {};
