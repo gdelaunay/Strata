@@ -7044,8 +7044,10 @@ int main(int argc, char** argv) {
         }
         if (native_pack) skip.insert("token_embd.weight");
         // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+        // quantizes them from the pack file), so their bf16 copy is not loaded. STRATA_HC_Q8_DROP_BF16=1 extends the
+        // skip to multi-GPU layer splits (goal chantier 1, 2026-12-27); default off keeps the multi-GPU bf16 rows.
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested() &&
+            (!multi_gpu || strata::core::NativeDense::hc_q8_drop_bf16_env()))
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).

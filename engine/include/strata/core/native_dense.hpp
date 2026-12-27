@@ -55,6 +55,9 @@ public:
     /// user set, also 0, is kept).  Returns whether it set it.  Must run before the first read of the switch (`hc_q8_requested`).
     static bool apply_hc_q8_default(const std::vector<std::string>& shards);
     static bool hc_q8_requested();
+    /// Goal chantier 1 (2026-12-27): STRATA_HC_Q8_DROP_BF16=1 lets generate.cpp apply `add_hc_skip` on multi-GPU
+    /// layer splits too (upstream gates the skip to single GPU). Default off: multi-GPU keeps the bf16 rows.
+    static bool hc_q8_drop_bf16_env();
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:

@@ -897,6 +897,13 @@ bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {
 
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
+// Goal chantier 1 (2026-12-27): STRATA_HC_Q8_DROP_BF16=1 lets generate.cpp apply add_hc_skip on multi-GPU layer
+// splits too (upstream gates the skip to single GPU). Default off: multi-GPU keeps the bf16 rows as before.
+bool NativeDense::hc_q8_drop_bf16_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_DROP_BF16"); return v && v[0] == '1'; }();
+    return on;
+}
+
 bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip) {
     std::FILE* f = std::fopen((pack_dir + "/index.txt").c_str(), "rb");
     if (!f) return false;
