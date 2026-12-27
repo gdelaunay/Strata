@@ -2395,7 +2395,16 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         return;
     }
 #endif
-    if (n_tok > 8) {
+    // Goal C14 (chantier 2 gemv small-output, 2026-12-28) : STRATA_GDN_AB_KBURST_SMALL_T=1 route
+    // aussi les petits n_tok (<=8, le décodé spéculatif) vers gdn_ab_wide_kburst_kernel (256 threads,
+    // 8 rows/bloc, bit-exact 0-ULP avec gdn_ab_body par construction) au lieu de gdn_ab_multi_kernel
+    // (32 blocks x 64 threads). Défaut off : comportement inchangé. Le kernel a des gardes tg<T
+    // partout (loads et stores), sûr pour T<9 ; la grille y = (n_tok+3)/4 couvre T=1..8.
+    static const bool kburst_small_t = [] {
+        const char* v = std::getenv("STRATA_GDN_AB_KBURST_SMALL_T");
+        return v && v[0] == '1';
+    }();
+    if (n_tok > 8 || (kburst_small_t && (n_embd & 255) == 0)) {
         if ((n_embd & 255) == 0) {
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
             gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
@@ -2403,11 +2412,13 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             check("gdn_ab_wide_kburst");
             return;
         }
-        const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
-        gdn_ab_tiled8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
-            x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
-        check("gdn_ab_tiled8");
-        return;
+        if (n_tok > 8) {
+            const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
+            gdn_ab_tiled8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
+            check("gdn_ab_tiled8");
+            return;
+        }
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
