@@ -4420,7 +4420,14 @@ bool tq_sub8_on() {
 // bitwise identical to #10198; STRATA_IQ_SUB64=1 turns it on for any CUDA card, =0 off. Never on HIP.
 bool iq_sub64_on() {
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    return false;
+    // C10 experiment (fork local/opti) : honor STRATA_IQ_SUB64 on HIP too (default off, as on CUDA).
+    // Upstream gates this "Never on HIP" by policy; launch_pdl and the kernel code are HIP-compatible.
+    if (g_old_kernels || g_no_sub16_gu) return false;
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_IQ_SUB64");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return env;
 #else
     if (g_old_kernels || g_no_sub16_gu) return false;
     static const bool env = [] {
@@ -5249,7 +5256,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if 1 // C10 experiment: open the iq_sub64 launch gate on HIP (runtime gate iq_sub64_gu keeps default off)
     // iq_sub64_on: the 64-call rows (n_embd 2048) as 16-lane rows too; the grid has 16 rows a block (gu_sub16_rows)
     if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
         if (!g_old_kernels && iq_sub64_gu(L)) {
@@ -5321,7 +5328,7 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
         const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
         bool stage = false;
         if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if 1 // C10 experiment: open the iq_sub64 swiglu gate on HIP (runtime gate keeps default off)
         // iq_sub64_on: the 64-call rows of n_embd 2048 (the same 32-column blocks, row_dot2_80_sub16's 64-dot form)
         if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
             if (iq_sub64_gu(L)) {
@@ -5359,7 +5366,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         }
         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if 1 // C10 experiment: open the iq_sub64 down gate on HIP (env off -> inner else reproduces the HIP path exactly)
     else if constexpr (kSub64Down<TD>) {   // iq_sub64_on: the 16-call rows (FF 512) as 8-lane rows; the grid has 32 rows a block
         if (iq_sub64_d(L)) {
             if (g_stage_grid && !((TD == 18 || TD == 21) && !stage_tables_on()))
@@ -9889,7 +9896,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
         } else {
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if 1 // C10 experiment: open the grouped gu fused IQ gate on HIP (sub64=false -> plain PDL, as before)
         // iq_sub64_on: the IQ gate/up types' 64-call rows (n_embd 2048) as 16-lane row pairs (NV64_SUB16)
         const bool sub64 = iq_sub64_gu(L);
 #define STRATA_GU_FUSED_IQ(T) \
@@ -10171,7 +10178,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else {
 #endif
 #define STRATA_DOWN_LDS_PDL_S8(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if 1 // C10 experiment: open the grouped down LDS IQ gate on HIP (sub64=false -> plain PDL, as before)
         // iq_sub64_on: the IQ down types' 16-call rows (FF 512) as 8-lane rows (NV16_SUB8; the same 64-row blocks)
         const bool sub64 = iq_sub64_d(L);
 #define STRATA_DOWN_LDS_IQ(T) \
