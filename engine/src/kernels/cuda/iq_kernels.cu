@@ -4441,12 +4441,24 @@ bool iq_sub64_on() {
 // launch_gu_swiglu / launch_down and native_expert_grouped's grids test the same functions, so kernel and grid agree
 bool iq_sub64_gu(const NativeExpertLayout& L) {
     const int t = L.gu_type;
-    return (t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29) && L.n_embd == 2048 &&
+    const bool on = (t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29) && L.n_embd == 2048 &&
            gu_split(t) && gu_calls(t, L.n_embd) == 64 && iq_sub64_on();
+    if (on) {   // C10 experiment: one-time proof print that the sub-warp path activates on HIP
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "strata iq: C10 sub64 GU path ACTIVE type=%d n_embd=%lld calls=%d\n",
+                                               t, (long long) L.n_embd, gu_calls(t, L.n_embd)); }
+    }
+    return on;
 }
 bool iq_sub64_d(const NativeExpertLayout& L) {
     const int t = L.d_type;
-    return (t == 16 || t == 17 || t == 18 || t == 21 || t == 22) && L.n_ff == 512 && L.n_embd % 32 == 0 && iq_sub64_on();
+    const bool on = (t == 16 || t == 17 || t == 18 || t == 21 || t == 22) && L.n_ff == 512 && L.n_embd % 32 == 0 && iq_sub64_on();
+    if (on) {   // C10 experiment: one-time proof print
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "strata iq: C10 sub64 DOWN path ACTIVE type=%d n_ff=%lld\n",
+                                               t, (long long) L.n_ff); }
+    }
+    return on;
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
