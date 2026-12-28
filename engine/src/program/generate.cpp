@@ -6783,7 +6783,7 @@ int main(int argc, char** argv) {
         }
         const char* dh_env = ::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS");
         if (user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
-            o.layer_split.empty() && o.batch <= 0 && o.peer_device < 0) {
+            (o.layer_split.empty() || o.serve) && o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
@@ -8303,7 +8303,8 @@ int main(int argc, char** argv) {
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed).  A given
         // --pcie-frac is every stage's share and skips these probes (pcie_given); there is no per-stage setting yet.
         st.pcie_frac = o.pcie_frac;
-        if (!pcie_given && native_pack) {
+        const bool no_share = user_device_hits_env && o.pcie_frac == 0.0;   // STRATA_VERIFY_DEVICE_HITS=1: no stage has a share
+        if (!pcie_given && native_pack && !no_share) {
             std::string bursts;
             const double bw = probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
@@ -20150,10 +20151,14 @@ int main(int argc, char** argv) {
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
         };
         // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
-        const char* no_pcie_block = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
-                              : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
+        const bool on_split = multi_gpu || !stages.empty();
+        const auto no_pcie_block_of = [&](bool split_ok) -> const char* {
+            return d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+                              : on_split && !split_ok ? "a layer split" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+        };
+        const char* no_pcie_block = no_pcie_block_of(false);
         const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
@@ -20167,6 +20172,34 @@ int main(int argc, char** argv) {
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+        }
+        // STRATA_VERIFY_DEVICE_HITS=1 on a layer split: each stage plans its hits from its own card's residency table, which
+        // res_sync / res_upload keep equal to the host's on every card before a window.  All the stages or none: they share the pool.
+        if (on_split && strata::core::device_hits_env_on(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS"))) {
+            const char* off = no_pcie_block_of(true) != nullptr ? no_pcie_block_of(true)
+                            : split_same || stages.empty() ? "a split on one card"
+                            : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : !adapt_evict_sync() ? "STRATA_ADAPT_EVICT_SYNC=0"
+                            : pcie_auto.on || drive.d.pcie_num != 0 ||
+                              std::any_of(split_drive.pcie_num.begin(), split_drive.pcie_num.end(), [](int v) { return v != 0; })
+                                  ? "a PCIe share: pass --pcie-frac 0"
+                            : fs_swap != nullptr ? "the file tier" : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE=1" : nullptr;
+            const auto share_off = [&](bool v) {
+                ver.set_no_pcie_share(v);
+                for (auto& st : stages) st->ver.set_no_pcie_share(v);
+            };
+            if (off == nullptr) {
+                share_off(true);
+                if (!ver.device_hits_active() ||
+                    !std::all_of(stages.begin(), stages.end(), [](const auto& st) { return st->ver.device_hits_active(); })) {
+                    share_off(false);
+                    off = "a stage cannot plan on its card";
+                }
+            }
+            if (off == nullptr)
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device, on the %zu "
+                                     "cards of the layer split\n", stages.size() + 1);
+            else
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1 is not used on this layer split (%s)\n", off);
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
