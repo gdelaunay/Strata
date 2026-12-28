@@ -19,6 +19,7 @@
 #include "strata/core/lm_stage_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
+#include "strata/prefill/block_stream.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -1836,6 +1837,55 @@ struct PrefillWarmer {
     }
 };
 
+namespace {
+// STRATA_PREFILL_BLOCK_STREAM=N (block_stream.hpp): ring entries per DMA of the streamed walk; unset or 0: one DMA per expert.
+int block_stream_entries() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_BLOCK_STREAM");
+        return block_stream::entries_from(e ? std::atoi(e) : 0);
+    }();
+    return v;
+}
+/// The pinned host blocks of one prompt path, their copies' events and the threads that fill them.
+struct BlockHost {
+    static constexpr int kHosts = 3;
+    std::vector<uint8_t*> buf;
+    std::vector<cudaEvent_t> done;
+    size_t bytes = 0;
+    std::unique_ptr<block_stream::HostBlocks> fill;
+
+    bool init(size_t block_bytes, int threads, int device) {
+        bytes = block_bytes;
+        for (int h = 0; h < kHosts; ++h) {
+            void* p = nullptr;
+            cudaEvent_t e = nullptr;
+            if (cudaHostAlloc(&p, block_bytes, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); break; }
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaFreeHost(p);
+                break;
+            }
+            buf.push_back((uint8_t*) p);
+            done.push_back(e);
+        }
+        if (buf.size() < 2) return false;
+        fill = std::make_unique<block_stream::HostBlocks>(
+            buf, threads, [this](size_t h) { cudaEventSynchronize(done[h]); },
+            [device] {
+                cudaSetDevice(device);
+                strata::platform::name_this_thread("strata-block");
+                strata::aux_cpus::pin_current_thread();
+            });
+        return true;
+    }
+    ~BlockHost() {
+        fill.reset();
+        for (cudaEvent_t e : done) { cudaEventSynchronize(e); cudaEventDestroy(e); }
+        for (uint8_t* p : buf) cudaFreeHost(p);
+    }
+};
+}  // namespace
+
 struct Prefill::Impl {
     operations::SelectorOp selector_op{};
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
@@ -1991,6 +2041,8 @@ struct Prefill::Impl {
     bool fused_bufs = false;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
+    std::unique_ptr<BlockHost> block_host;  // STRATA_PREFILL_BLOCK_STREAM
+    size_t block_ring = 0;                  // the ring slots whose last walk was in blocks (0: none), see block_settle
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
@@ -1998,6 +2050,14 @@ struct Prefill::Impl {
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
     int used_of[RING_MAX] = {};
+    // A block's experts are packed: an expert may lie in a neighbour's slot.  Before a walk that refills slot by slot,
+    // every slot of the blocks waits for all that `cs` has read so far.
+    void block_settle() {
+        if (block_ring == 0) return;
+        cudaEventRecord(used[0], cs);
+        for (size_t i = 0; i < block_ring; ++i) used_of[i] = 0;
+        block_ring = 0;
+    }
     // PLE
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
@@ -2198,6 +2258,7 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+    impl_->block_host.reset();
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -3102,6 +3163,19 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
+        if (const int per = block_stream_entries(); per > 0 && src != nullptr && !files) {
+            int dev = 0;
+            cudaGetDevice(&dev);
+            m.block_host = std::make_unique<BlockHost>();
+            const size_t bytes = (size_t) per * (((size_t) MAXBLOB() + 255) / 256 * 256);
+            if (m.block_host->init(bytes, threads, dev)) {
+                std::fprintf(stderr, "strata prefill: STRATA_PREFILL_BLOCK_STREAM=%d on device %d: %zu pinned blocks of %.1f MiB, %d threads\n",
+                             per, dev, m.block_host->buf.size(), (double) bytes / 1048576.0, threads);
+            } else {
+                std::fprintf(stderr, "strata prefill: STRATA_PREFILL_BLOCK_STREAM is off on device %d: no pinned RAM for its blocks\n", dev);
+                m.block_host.reset();
+            }
+        }
     }
     pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
     if (!m.warmer && src != nullptr && src->warms()) {
@@ -5246,6 +5320,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
     } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
+    struct BlockSettle {   // STRATA_PREFILL_BLOCK_STREAM: every other user of the ring refills it slot by slot
+        Impl* m;
+        ~BlockSettle() { m->block_settle(); }
+    } block_settle{&m};
     int64_t kv_prefetches = 0;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
@@ -5849,6 +5927,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
+        block_stream::Plan blk;        // STRATA_PREFILL_BLOCK_STREAM: this chunk's blocks ...
+        BlockHost* bh = nullptr;       // ... and their host side (null: one DMA per expert)
         if (stream_all) {
 #ifdef STRATA_WITH_LOOP
             seq_start.assign(loop_plan.size() + 1, 0);
@@ -5935,12 +6015,64 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
             }
 #endif
-            m.stager->start(std::move(js));
+            auto entry_bytes = [&](const StreamEntry& en) {
+#if defined(STRATA_HAVE_Q4S)
+                return (size_t) lay0.blob_bytes(en.l, en.e);
+#else
+                return (size_t) lay0.blob_bytes(en.l);
+#endif
+            };
+            if (m.block_host != nullptr && !seq.empty()) {
+                const char* why = nullptr;
+                const int per = block_stream_entries();
+                const size_t stride = m.ring > 1 ? (size_t) (m.stage_dev[1] - m.stage_dev[0]) : 0;
+                if (ps_on || m.pp) why = "a peer GPU";
+                else if (m.routed_upload) why = "STRATA_PREFILL_ROUTED_STREAM=1";
+                else if (!lay0.native) why = "not a native pack";
+#ifdef STRATA_WITH_LOOP
+                else if (loop_on) why = "a looped model";
+#endif
+                for (int64_t l = LB; why == nullptr && l < LE; ++l)
+                    if (fused::native_supported(lay0.fmt[(size_t) l].gu_type, lay0.fmt[(size_t) l].d_type))
+                        why = "a layer on the fused kernels";
+                if (why == nullptr) {
+                    std::vector<size_t> bytes(seq.size());
+                    for (size_t k = 0; k < seq.size(); ++k) bytes[k] = entry_bytes(seq[k]);
+                    if (!block_stream::make_plan(blk, (size_t) m.ring, stride, per, bytes)) why = "the ring is too short";
+                    for (size_t i = 1; why == nullptr && i < blk.ring(); ++i)
+                        if (m.stage_dev[i] != m.stage_dev[0] + i * stride) why = "the ring's slots are not contiguous";
+                    if (why == nullptr && *std::max_element(blk.bytes.begin(), blk.bytes.end()) > m.block_host->bytes)
+                        why = "a block does not fit its host buffer";
+                }
+                static std::atomic<bool> said{false};
+                if (why == nullptr) bh = m.block_host.get();
+                else if (!said.exchange(true))
+                    std::fprintf(stderr, "strata prefill: STRATA_PREFILL_BLOCK_STREAM is not used: %s\n", why);
+            }
+            if (m.block_ring != (bh ? blk.ring() : 0)) m.block_settle();
+            if (bh != nullptr) {
+                m.block_ring = blk.ring();
+                bh->fill->start(blk, [&seq, entry_bytes, src = m.src](size_t k, uint8_t* dst) {
+                    const StreamEntry& en = seq[k];
+                    if (en.blob != nullptr) { std::memcpy(dst, en.blob, entry_bytes(en)); return; }
+                    if (!src->copy_blobs(&en.l, &en.e, &dst, 1)) {
+                        std::fprintf(stderr, "prefill: the expert source could not copy expert %d of layer %d\n", en.e, en.l);
+                        std::abort();
+                    }
+                });
+            } else {
+                m.stager->start(std::move(js));
+            }
         }
         struct StagerDone {
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
-        } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        } chunk_stager_done{stream_all && bh == nullptr ? m.stager.get() : nullptr};
+        struct BlocksDone {   // the threads read `seq` and `blk`
+            BlockHost* b;
+            ~BlocksDone() { if (b) b->fill->finish(); }
+        } chunk_blocks_done{bh};
+        const size_t ring_n = bh ? blk.ring() : (size_t) m.ring;   // entry k's slot is k % ring_n
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
             while (issued < limit) {
@@ -6027,7 +6159,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::thread* t;
             ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
         } issuer_join{&a_stop, &issuer};
-        const bool threaded_issue = stream_all && issuer_on && !seq.empty();
+        const bool threaded_issue = stream_all && (issuer_on || bh != nullptr) && !seq.empty();
         // Opt-in, the threaded issuer only: under WDDM every cudaEventRecord and cross-stream wait is a
         // submission of its own (~80 / ~45 us each on a 6900 XT under Windows 11, ~3 / ~0 us on Linux), and the
         // streamed walk paid one record and one wait per expert although a group gathers after ONE wait on its last
@@ -6036,8 +6168,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // after the one it needs (the copy stream is in order).  STRATA_PREFILL_COPY_WAIT_DEDUPE=1 skips the copy
         // stream's wait on a slot's release event when the previous slot was released by the same event (one flush).
         // The same copies into the same slots: the same bytes.
-        const bool sparse_copied = threaded_issue && copy_event_every > 1;
-        if (threaded_issue && (sparse_copied || copy_wait_dedupe)) {
+        const bool sparse_copied = threaded_issue && copy_event_every > 1 && bh == nullptr;
+        if (threaded_issue && bh == nullptr && (sparse_copied || copy_wait_dedupe)) {
             static bool said = false;
             if (!said) {
                 said = true;
@@ -6055,6 +6187,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::platform::name_this_thread("strata-issue");
                 strata::aux_cpus::pin_current_thread();
                 const core::OnDevice od(m.device);
+                if (bh != nullptr) {
+                    for (size_t b = 0; b < blk.count(); ++b) {
+                        while (!blk.issuable(b, a_consumed.load(std::memory_order_acquire))) {
+                            if (a_stop.load(std::memory_order_acquire)) return;
+                            std::this_thread::yield();
+                        }
+                        const auto th = Clock::now();
+                        const uint8_t* hb = bh->fill->wait(b, a_stop);
+                        if (hb == nullptr) return;
+                        const size_t d = b % blk.blocks, s0 = d * blk.per;
+                        int prev = -1;
+                        for (size_t sl = s0; sl < s0 + blk.per; ++sl) {
+                            if (m.stage_live[sl] && m.used_of[sl] != prev) {   // one wait per release event
+                                prev = m.used_of[sl];
+                                cudaStreamWaitEvent(m.copy, m.used[prev], 0);
+                                ++iss_waits;
+                            }
+                            m.stage_live[sl] = true;
+                            m.pp_tracker.note_stg_slot((int) sl);
+                        }
+                        cudaMemcpyAsync(m.stage_dev[s0], hb, blk.bytes[b], cudaMemcpyHostToDevice, m.copy);
+                        cudaEventRecord(m.copied[d], m.copy);
+                        cudaEventRecord(bh->done[b % bh->done.size()], m.copy);
+                        (void) cudaStreamQuery(m.copy);   // WDDM batches a stream's work until a driver call: hand it over now
+                        bh->fill->issued(b);
+                        iss_ms += ms_since(th);
+                        iss_streamed += (int64_t) (blk.end_of(b) - blk.begin_of(b));
+                        a_issued.store(blk.end_of(b), std::memory_order_release);
+                    }
+                    return;
+                }
                 if (rs_on) {
                     auto ops = routed_stream::make_ops(
                         [&] { return a_consumed.load(std::memory_order_acquire); },
@@ -6158,7 +6321,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
         // is given back (the issuer stays a ring ahead).
+        size_t blk_waited = 0;   // the blocks `cs` already waits for (the copies land in order)
         auto wait_copied = [&](size_t k, size_t slot) {
+            if (bh != nullptr) {
+                const size_t b = blk.block_of(k);
+                if (b < blk_waited) return;
+                cudaStreamWaitEvent(m.cs, m.copied[b % blk.blocks], 0);
+                blk_waited = b + 1;
+                return;
+            }
             if (!sparse_copied) {
                 cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
                 return;
@@ -9956,15 +10127,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // walk's `gg_nslots == 0 -> give_back(consumed)` then hands back everything up to here), so no slot of the open group
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
-                            static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
+                            // The block walk (STRATA_PREFILL_BLOCK_STREAM) defers unless STRATA_I8_DEFER=0, and its skipped entries record
+                            // nothing: no kernel reads them, and a block waits for the release events of every entry it overwrites.
+                            static const int i8_defer_env = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v == nullptr ? -1 : v[0] == '1' ? 1 : 0; }();
+                            const bool i8_defer = bh ? i8_defer_env != 0 : i8_defer_env == 1;
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
-                                                       (k + 1 - given_upto) + (size_t) strata::prefill::i8grp::kGroupMax + 2 < (size_t) m.ring;
+                                                       (bh ? blk.can_defer(k, given_upto, (size_t) strata::prefill::i8grp::kGroupMax)
+                                                           : (k + 1 - given_upto) + (size_t) strata::prefill::i8grp::kGroupMax + 2 < (size_t) m.ring);
                                     if (gg_nslots > 0 && !defer) flush(0);   // the open group's slots get their event first
-                                    const int sl = (int) (k % (size_t) m.ring);
-                                    cudaEventRecord(m.used[sl], m.cs);
-                                    m.used_of[sl] = sl;
+                                    if (bh == nullptr) {
+                                        const int sl = (int) (k % (size_t) m.ring);
+                                        cudaEventRecord(m.used[sl], m.cs);
+                                        m.used_of[sl] = sl;
+                                    }
                                     consumed = ++k;
                                     if (!defer) give_back(consumed);
                                 }
@@ -9973,14 +10150,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t e = order[j];
                                 release_to(e);
                                 if (k < kend && seq[k].e == e) {
-                                    const int sl = (int) (k % (size_t) m.ring);
+                                    const int sl = (int) (k % ring_n);
                                     wait_issued(k);
                                     if (!group_gather) {
                                         pt.mark(kPfWaitCopy, cs);
                                         wait_copied(k, (size_t) sl);
                                     }
                                     cur_entry = k;
-                                    if (!compute(j, m.stage_dev[sl], sl, -1)) return false;
+                                    const uint8_t* at = bh ? m.stage_dev[(blk.block_of(k) % blk.blocks) * blk.per] + blk.off[k] : m.stage_dev[sl];
+                                    if (!compute(j, at, sl, -1)) return false;
                                     consumed = ++k;
                                     if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
                                 } else {
@@ -10449,7 +10627,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              (long long) iss_streamed, seq.size(), rs_dropped, rs_depth);
                 std::fflush(stderr);
             }
-            if (copy_wait_dedupe && pt.on)
+            if (bh != nullptr && pt.on)
+                std::fprintf(stderr, "strata prefill copies: %lld experts in %zu blocks, %lld release waits\n",
+                             (long long) iss_streamed, blk.count(), (long long) iss_waits);
+            if (copy_wait_dedupe && pt.on && bh == nullptr)
                 std::fprintf(stderr, "strata prefill copies: %lld slot waits, %lld skipped as the same release event\n",
                              (long long) iss_waits, (long long) iss_dedup);
         }

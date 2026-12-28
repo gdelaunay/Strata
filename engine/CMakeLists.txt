@@ -907,6 +907,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(routed_stream_test PRIVATE include)
   target_link_libraries(routed_stream_test PRIVATE Threads::Threads)
   add_test(NAME routed_stream_test COMMAND routed_stream_test)
+  # STRATA_PREFILL_BLOCK_STREAM: the block plan and the host threads on a simulated card
+  add_executable(block_stream_test tests/prefill/block_stream_test.cpp)
+  target_include_directories(block_stream_test PRIVATE include)
+  target_link_libraries(block_stream_test PRIVATE Threads::Threads)
+  add_test(NAME block_stream_test COMMAND block_stream_test)
 
   # Wave 3C: pp-pool staging-slot write tracking & selective restore invariant (header-only, no GPU)
   add_executable(pp_pool_tracker_test src/prefill/pp_pool_tracker_test.cpp)
