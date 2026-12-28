@@ -46,6 +46,7 @@
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/core/split_helper.hpp"
 #include "strata/core/nv_defaults.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
 #include "../backends/cuda/runtime.hpp"
@@ -2760,6 +2761,61 @@ int adapt_fetch() {
 bool adapt_fetch_dma() {
     static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_FETCH_DMA"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
+}
+
+/// STRATA_SPLIT_HELP=1 (opt-in, a two-card layer split under --serve): each card holds experts of the other stage's layers and computes
+/// them while that stage runs (split_helper.hpp).  =A,B: the MiB given to them on the first and the second card (default 1536 each,
+/// about what the prompt path borrows: those slots are the ones it takes).
+struct SplitHelpAsk { bool on = false; uint64_t bytes[2] = {0, 0}; };
+SplitHelpAsk split_help_ask() {
+    SplitHelpAsk a;
+    const char* e = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_HELP");
+    if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0) return a;
+    a.on = true;
+    const char* comma = std::strchr(e, ',');
+    a.bytes[0] = comma != nullptr ? (uint64_t) std::max(0ll, std::atoll(e)) << 20 : 1536ull << 20;
+    a.bytes[1] = comma != nullptr ? (uint64_t) std::max(0ll, std::atoll(comma + 1)) << 20 : 1536ull << 20;
+    return a;
+}
+
+/// Of `own` (one stage's (layer, expert) pairs, hottest first), the pairs the other card takes: two in five down the ranking, so both
+/// cards get experts of every heat, until `bytes` are used.  `own` keeps the rest, in order.
+std::vector<std::pair<int32_t, int32_t>> split_help_take(std::vector<std::pair<int32_t, int32_t>>& own, uint64_t bytes, int64_t slot_guard) {
+    std::vector<std::pair<int32_t, int32_t>> taken, keep;
+    uint64_t used = 0;
+    for (size_t i = 0; i < own.size(); ++i) {
+        const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) strata::kernels::cpu::expert_layout().blob_bytes(own[i].first), slot_guard);
+        if ((i % 5 == 1 || i % 5 == 3) && used + b <= bytes) { used += b; taken.push_back(own[i]); }
+        else keep.push_back(own[i]);
+    }
+    own.swap(keep);
+    return taken;
+}
+
+/// A card's cache list once its size is known (`slots` slots, `bytes` in all): its own pairs, then the other stage's `foreign` pairs at the
+/// end, where the prompt path borrows.  `sizes` follows; the pairs without a slot stay behind the list.
+void split_help_layout(std::vector<std::pair<int32_t, int32_t>>& own, const std::vector<std::pair<int32_t, int32_t>>& foreign,
+                       std::vector<int64_t>& sizes, int64_t slot_guard) {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    auto stride = [&](const std::pair<int32_t, int32_t>& pr) {
+        return (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
+    };
+    uint64_t room = 0, need = 0;
+    for (const int64_t b : sizes) room += (uint64_t) strata::core::ExpertCache::slot_stride(b, slot_guard);
+    for (const auto& pr : foreign) need += stride(pr);
+    size_t n_own = 0;
+    uint64_t used = 0;
+    while (n_own < own.size() && used + stride(own[n_own]) + need <= room) used += stride(own[n_own++]);
+    std::vector<std::pair<int32_t, int32_t>> list(own.begin(), own.begin() + (ptrdiff_t) n_own);
+    sizes.clear();
+    for (const auto& pr : foreign) {
+        if (used + stride(pr) > room) break;
+        used += stride(pr);
+        list.push_back(pr);
+    }
+    for (const auto& pr : list) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
+    list.insert(list.end(), own.begin() + (ptrdiff_t) n_own, own.end());
+    own.swap(list);
 }
 
 /// ExpertDispatch::evict_sync where the tier does not wait for its copies; STRATA_ADAPT_EVICT_SYNC=0 turns it off.
@@ -5566,7 +5622,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    strata::core::set_peer_portable(peer_on(o) || (split_help_ask().on && !o.layer_split.empty()));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
     strata::prefill::peer_device_requested().store(peer_on(o));
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
@@ -9378,6 +9434,25 @@ int main(int argc, char** argv) {
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
         }
     }
+    // STRATA_SPLIT_HELP: the pairs each card holds for the other stage ([0]: on the first card, layers of the second stage)
+    std::vector<std::pair<int32_t, int32_t>> help_pairs[2];
+    bool split_help = false;
+    if (const SplitHelpAsk ask = split_help_ask(); ask.on) {
+        const char* off = !multi_gpu || split_same || stages.size() != 1 ? "it needs a layer split over two cards"
+                        : !o.serve || !native_pack || profile.empty() || o.expert_cache == 0 ? "it needs --serve, a native pack and an expert cache"
+                        : o.batch > 0 || o.pipeline_windows > 0 || o.adapt_async || o.vram_elastic || peer_on(o) ? "--batch, --pipeline-windows, --adapt-async, --vram-elastic or --peer-device"
+                        : nib::any_on() || strata::kernels::cpu::hadamard_spec().any() ? "the expert format"
+#if defined(STRATA_HAVE_Q4S)
+                        : strata::kernels::cpu::expert_layout().sk ? "the expert format"
+#endif
+                        : adapt_overlap() || adapt_nowait() || adapt_lag() > 1 ? "STRATA_ADAPT_OVERLAP, _NOWAIT or _LAG" : nullptr;
+        if (off != nullptr) std::fprintf(stderr, "strata serve: STRATA_SPLIT_HELP is not used (%s)\n", off);
+        else {
+            split_help = true;
+            help_pairs[1] = split_help_take(profile, ask.bytes[1], 0);
+            help_pairs[0] = split_help_take(stages[0]->profile, ask.bytes[0], 0);
+        }
+    }
 
     // ---- `--layer-split auto` with the trim asked: THE STAGES' WEIGHTS, NOW THAT THE SPLIT IS KNOWN.  Each later card
     // loads the dense weights of the layers it runs and nothing else (before this they loaded in the loop above, a
@@ -12557,6 +12632,7 @@ int main(int argc, char** argv) {
             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
 #endif
         }
+        if (split_help) split_help_layout(profile, help_pairs[0], sized_slots, slot_guard);
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
@@ -13604,6 +13680,7 @@ int main(int argc, char** argv) {
             sized.push_back((int64_t) nib::slot_bytes(pr.first));
 #endif
         }
+        if (split_help) split_help_layout(st.profile, help_pairs[1], sized, slot_guard);
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
@@ -14732,6 +14809,19 @@ int main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
+    // STRATA_SPLIT_HELP: help_res[layer, expert] = its slot on the card that is NOT its stage's, or -1; the same table on both cards
+    std::vector<int32_t> help_res;
+    int32_t* d_help_res[2] = {nullptr, nullptr};
+    auto help_put = [&]() -> cudaError_t {
+        cudaError_t r = cudaSuccess;
+        for (int c = 0; c < 2 && split_help && !help_res.empty() && d_help_res[c] != nullptr; ++c) {
+            const strata::core::OnDevice on(c == 0 ? primary_device : stages[0]->dev);
+            cudaError_t e = cudaMemcpy(d_help_res[c], help_res.data(), help_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(nullptr);
+            if (r == cudaSuccess) r = e;
+        }
+        return r;
+    };
     const bool zero_slot_res = (o.expert_cache == 0) && native_pack && !profile.empty() && !o.no_pool;
     const bool graph_hits = (hit_fn != nullptr || zero_slot_res) && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
@@ -14790,6 +14880,31 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: layer split: CUDA%d residency table failed\n", st->dev);
                 return 1;
             }
+        }
+        if (split_help) {
+            help_res.assign(host_res.size(), strata::core::kNotResident);
+            int64_t n_help[2] = {0, 0};
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int st = stage_of(l);
+                    const int32_t slot = st == 0 ? stages[0]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                    help_res[(size_t) (l * g.n_expert + e)] = slot;
+                    if (slot >= 0) { ++n_help[1 - st]; ++resident; }
+                }
+            for (int c = 0; c < 2; ++c) {
+                const strata::core::OnDevice on(c == 0 ? primary_device : stages[0]->dev);
+                if (cudaMalloc((void**) &d_help_res[c], help_res.size() * sizeof(int32_t)) != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: STRATA_SPLIT_HELP: the residency table does not fit on card %d\n", c);
+                    return 1;
+                }
+            }
+            if (help_put() != cudaSuccess) {
+                std::fprintf(stderr, "strata serve: STRATA_SPLIT_HELP: the residency table could not be written\n");
+                return 1;
+            }
+            drive.d.help_res = help_res.data();
+            std::fprintf(stderr, "strata serve: STRATA_SPLIT_HELP: the first card holds %lld experts of layers %lld-%lld, the second %lld of layers 0-%lld\n",
+                         (long long) n_help[0], (long long) split_at[0], (long long) (g.n_layers - 1), (long long) n_help[1], (long long) (split_at[0] - 1));
         }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;
@@ -18033,6 +18148,20 @@ int main(int argc, char** argv) {
             o.spec = w.spec, o.lookup_max_t = w.lookup_max_t, o.mtp_max_t = w.mtp_max_t;
             if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
         }
+        strata::core::SplitHelper split_helpers[2];
+        if (split_help) {   // STRATA_SPLIT_HELP: the second card beside stage 1, the first beside stage 2
+            GpuStage& gs = *stages[0];
+            const int mt = std::min(ver.max_t(), gs.ver.max_t());
+            const bool ok_h = split_helpers[0].open(gs.dev, 0, split_at[0], g.n_expert, (int) K, mt, d_help_res[1], gs.cache.device_slot(0),
+                                                    gs.cache.slot_offsets(), gs.cache.slots(), err) &&
+                              split_helpers[1].open(primary_device, split_at[0], g.n_layers, g.n_expert, (int) K, mt, d_help_res[0], xcache.device_slot(0),
+                                                    xcache.slot_offsets(), xcache.slots(), err) &&
+                              ver.set_helper(&split_helpers[0], err) && gs.ver.set_helper(&split_helpers[1], err);
+            if (!ok_h) {
+                std::fprintf(stderr, "strata serve: STRATA_SPLIT_HELP: %s\n", err.c_str());
+                return 1;
+            }
+        }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -20442,8 +20571,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
                          aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
+        const size_t help_at = split_help ? host_res.size() : SIZE_MAX;   // STRATA_SPLIT_HELP: a pair index past this one names help_res
+        auto res_at = [&](size_t i) -> int32_t& { return i >= help_at ? help_res[i - help_at] : host_res[i]; };
+        auto pair_at = [&](int32_t i) -> int64_t { return (size_t) i >= help_at ? (int64_t) ((size_t) i - help_at) : (int64_t) i; };
         auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
             cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
+            if (split_help) { const cudaError_t e = help_put(); if (r == cudaSuccess) r = e; }
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
                 const cudaError_t e = res_put(st->d_res);
@@ -20473,12 +20606,12 @@ int main(int argc, char** argv) {
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
-                host_res[(size_t) i] = slot;
-                srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
+                res_at((size_t) i) = slot;
+                srcp->release(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert);   // in VRAM now: RAM not needed
+                if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) pair_at(i)] = 0;
             }
             if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
-                for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
+                for (const auto& pr : pending) if ((size_t) pr.first < help_at) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
             pending.clear();
@@ -20663,7 +20796,7 @@ int main(int argc, char** argv) {
                 const int stn = multi_gpu ? stage_of(layer) : 0;
                 return stn > 0 ? &stages[(size_t) stn - 1]->cache : &xcache;
             };
-            struct Swap { float gain; int32_t layer, in, out_layer, out; };
+            struct Swap { float gain; int32_t layer, in, out_layer, out; bool help = false; };   // help: the victim's slot is on the other card
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             if (!elay.sk) {
@@ -20676,8 +20809,10 @@ int main(int argc, char** argv) {
                     vict.clear();
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
+                    const int32_t* rh = split_help ? help_res.data() + l * g.n_expert : nullptr;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
+                        if (rh != nullptr && rh[e] >= 0) vict.emplace_back(u[e], e);   // STRATA_SPLIT_HELP: held by the other card
+                        else if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                         else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e) && !(zs_on && promo_cd.protected_slot(r[e], cd_rounds))) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
@@ -20690,7 +20825,8 @@ int main(int argc, char** argv) {
                             ? strata::core::async_promo::beats_victim(cand[i].first, 1u, vict[i].first, 1u, o.adapt_min_gain, admit_margin)
                             : (cand[i].first >= vict[i].first + o.adapt_min_gain);
                         if (!ok_swap) break;
-                        swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, (int32_t) l, vict[i].second});
+                        swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, (int32_t) l, vict[i].second,
+                                         rh != nullptr && rh[vict[i].second] >= 0});
                     }
                 }
             } else {
@@ -20860,10 +20996,11 @@ int main(int argc, char** argv) {
                         cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
                 }
 #if defined(STRATA_HAVE_Q4S)
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
-                const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                const size_t in = (size_t) s.layer * g.n_expert + s.in + (s.help ? help_at : 0);
+                const size_t out = (size_t) s.out_layer * g.n_expert + s.out + (s.help ? help_at : 0);
+                const int32_t slot = fenced_slots.empty() ? res_at(out) : fenced_slots[si];
                 nib::guard_raw(s.layer, "the adaptive tier's copy in");
-                const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
+                const int stn = s.help ? 1 - stage_of(s.layer) : multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the victim's cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 strata::core::ExpertCache* dst_cache = gs ? &gs->cache : &xcache;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
@@ -20929,7 +21066,7 @@ int main(int argc, char** argv) {
                 }
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
-                host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                res_at(out) = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
 #if defined(STRATA_HAVE_Q4S)
                 srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #else
@@ -20948,7 +21085,7 @@ int main(int argc, char** argv) {
                     cudaStreamSynchronize(adapt_stream);   // no callback: wait here, the gate opens at once
                     agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
                 }
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) pair_at((int32_t) in)] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
 #if defined(STRATA_HAVE_Q4S)
@@ -21459,7 +21596,8 @@ int main(int argc, char** argv) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-            for (const auto& p : pending) resident[(size_t) p.first] = 1;
+            for (size_t i = 0; i < help_res.size(); ++i) resident[i] |= (uint8_t) (help_res[i] >= 0);
+            for (const auto& p : pending) resident[(size_t) pair_at(p.first)] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             std::string e;
@@ -29853,7 +29991,7 @@ int main(int argc, char** argv) {
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
                         if (!p.sp->borrow_slot_touched(rel_lo, rel_hi)) {
-                            host_res[(size_t) i] = slot;
+                            res_at((size_t) i) = slot;
                             ++n_skipped;
                             continue;
                         }
@@ -29861,7 +29999,7 @@ int main(int argc, char** argv) {
                     ++n_restored;
                     strata::core::BlobPart parts[3];
                     const bool want_parts = rlay.sk || (refill_parts && !refill_blocking());
-                    const int np = want_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                    const int np = want_parts ? srcp->blob_parts(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place (or Q4S header+body): pieces go straight to the slot
 #else
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
@@ -29870,31 +30008,31 @@ int main(int argc, char** argv) {
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
                         if (!p.sp->borrow_slot_touched(rel_lo, rel_hi)) {
-                            host_res[(size_t) i] = slot;
+                            res_at((size_t) i) = slot;
                             ++n_skipped;
                             continue;
                         }
                     }
                     ++n_restored;
                     strata::core::BlobPart parts[3];
-                    const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                    const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
 #endif
                         if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
-                        host_res[(size_t) i] = slot;
+                        res_at((size_t) i) = slot;
                         continue;
                     }
-                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const uint8_t* b = srcp->blob_stable(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert);
 #if defined(STRATA_HAVE_Q4S)
-                    const int64_t nb = (int64_t) rlay.blob_bytes(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) rlay.blob_bytes(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert);
 #else
-                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pair_at(i) / g.n_expert);
 #endif
                     if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
                                                             : p.cache->fill_slot_queued(slot, b, e, nb)))
                         return false;
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-                    host_res[(size_t) i] = slot;
+                    res_at((size_t) i) = slot;
                 }
                 if (trace) {
                     std::fprintf(stderr, "strata trace: pp-pool refill restored %lld / %zu lent slots (skipped %lld untouched, stg_hi=%d)\n",
@@ -29916,7 +30054,7 @@ int main(int argc, char** argv) {
                     int64_t bad = 0;
                     std::vector<uint8_t> dev_buf, host_buf;
                     for (const auto& [i, slot] : p.lent) {
-                        const int64_t ll = (int64_t) i / g.n_expert, ee = (int64_t) i % g.n_expert;
+                        const int64_t ll = pair_at(i) / g.n_expert, ee = pair_at(i) % g.n_expert;
 #if defined(STRATA_HAVE_Q4S)
                         const size_t nb = (size_t) vlay.blob_bytes(ll, ee);
 #else
@@ -29954,7 +30092,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
-                    srcp->release(i / g.n_expert, i % g.n_expert);
+                    srcp->release(pair_at(i) / g.n_expert, pair_at(i) % g.n_expert);
 #endif
                 if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                 p.lent.clear();
@@ -30240,6 +30378,13 @@ int main(int argc, char** argv) {
                                 any = true;
                             }
                         }
+                    for (size_t i = 0; i < help_res.size(); ++i) {   // STRATA_SPLIT_HELP: the other stage's experts in this cache
+                        const int64_t l = (int64_t) i / g.n_expert;
+                        if ((l >= p.lb && l < p.le) || help_res[i] < first) continue;
+                        p.lent.emplace_back((int32_t) (i + help_at), help_res[i]);
+                        help_res[i] = strata::core::kNotResident;
+                        any = true;
+                    }
                     p.lent_chunk = want_p;
                 }
                 for (const PfPart& p : pf_parts)

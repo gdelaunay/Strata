@@ -697,6 +697,10 @@ struct ExpertDispatch {
     /// (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1; STRATA_ADAPT_EVICT_SYNC=0: off, for an A/B).  `res_dirty` asks the
     /// driver to patch the device's copy before the next window, `res_dirty_idx` lists the entries changed since.
     bool evict_sync = false;
+    /// STRATA_SPLIT_HELP: [n_layers * n_expert], the slot of an expert held by the card that helps its layer's stage, or -1.  Its rows
+    /// are that card's (Verifier::set_helper): neither planned, computed nor zeroed here.
+    const int32_t* help_res = nullptr;
+    int64_t help_entries = 0;   ///< routed entries left to it
     bool res_dirty = false;
     std::vector<int32_t> res_dirty_idx;
     /// STRATA_ADAPT_CHECKRES: device snapshot before the window and highest layer visited in it.

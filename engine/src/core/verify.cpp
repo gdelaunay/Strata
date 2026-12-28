@@ -24,6 +24,7 @@
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/split_helper.hpp"
 #include "strata/core/p2p_safe.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -877,11 +878,11 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_, h_help_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
-    if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
+    if ((peer_autonomous_ || helper_ != nullptr) && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
@@ -1105,6 +1106,23 @@ Verifier::~Verifier() {
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+    if (h_help_) cudaFreeHost(h_help_);
+}
+
+bool Verifier::set_helper(SplitHelper* helper, std::string& err) {
+    if (h_help_ == nullptr) {
+        const OnDevice on_device(device_);
+        if (cudaHostAlloc((void**) &h_help_, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &m_help_, h_help_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: the split helper's flag could not be allocated";
+            return false;
+        }
+        std::memset(h_help_, 0, 64);
+    }
+    if (!helper->bind(h_seq_, h_x_, h_ids_, h_ymiss_, h_help_, err)) return false;
+    helper_ = helper;
+    return true;
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -4938,7 +4956,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
-                doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                doorbell_publish_res(xm, ids_ + tb * K, helper_ != nullptr ? nullptr : layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
             if (sh_fork_late) {
@@ -5252,7 +5270,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr && helper_ == nullptr;
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
@@ -5261,6 +5279,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            if (helper_ != nullptr) wait_flag_ge(m_help_, ring, cs);   // the other card's rows are in m_ymiss_ too
             stamp(l, 23, grp);
             if (zc_here) {
                 // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
@@ -5384,7 +5403,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr && helper_ == nullptr;   // 143-amdk
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
@@ -5408,6 +5427,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else
                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
+                if (helper_ != nullptr) wait_flag_ge(m_help_, ring, cs);   // the other card's rows are in m_ymiss_ too
                 stamp(l, 23, grp);
                 if (zc_here) {
                     // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
@@ -6468,6 +6488,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_help_ != nullptr) *(volatile uint32_t*) h_help_ = 0;
     if (h_dev_skip_ != nullptr && dev_skip_n_ > 0) std::memset(h_dev_skip_, 0, dev_skip_n_ * sizeof(uint32_t));
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
@@ -6895,6 +6916,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+        if (helper_ != nullptr && !helper_->launch(T, G_launch, err)) return false;
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -6918,6 +6940,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+        if (helper_ != nullptr && !helper_->launch(T, G_launch, err)) return false;
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -6926,7 +6949,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
-        if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { if (peer_autonomous_ || helper_ != nullptr) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else

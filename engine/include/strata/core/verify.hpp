@@ -58,6 +58,7 @@ namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; clas
 namespace strata::core {
 
 class PeerExperts;
+class SplitHelper;
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -126,6 +127,9 @@ public:
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
+    /// STRATA_SPLIT_HELP: the other card computes the routed experts it holds of this stage's layers (split_helper.hpp).  After
+    /// `init`, before the first window; plain windows only (no batch, tree or pipelined ones).
+    bool set_helper(SplitHelper* helper, std::string& err);
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
 
@@ -1095,6 +1099,8 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    SplitHelper* helper_ = nullptr;       ///< set_helper; its flag: m_help_ rises to a layer's ring once the helper's rows are written
+    uint32_t *h_help_ = nullptr, *m_help_ = nullptr;
 
     // device
     void* arena_ = nullptr;
