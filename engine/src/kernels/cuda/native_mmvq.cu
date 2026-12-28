@@ -1211,7 +1211,8 @@ struct IQ4XSTraits {
             sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
             sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
         }
-        const float d = r.d * __low2float(x[iqs / 4].ds);
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
         return d * sumi;
     }
 };
