@@ -2043,6 +2043,7 @@ struct Prefill::Impl {
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
     std::unique_ptr<BlockHost> block_host;  // STRATA_PREFILL_BLOCK_STREAM
     size_t block_ring = 0;                  // the ring slots whose last walk was in blocks (0: none), see block_settle
+    bool i8_slim = false;                   // STRATA_PF_I8_SLIM: Xs, Hh and GU's gate/up rows hold kSlimTokens tokens
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
@@ -2731,6 +2732,37 @@ bool i8_wants_identity() {
     }();
     return on;
 }
+// STRATA_PF_I8_SLIM=1 (opt-in): every layer's experts run on the int8 kernels from kSlimTokens tokens up (they need 256 rows a
+// group, native_expert_i8_prompt), so the FP16 path's Xs / Hh and the gate/up rows of GU serve shorter chunks only: they are sized
+// for kSlimTokens, and above it GU is the int8 kernels' scratch, kSlimRow floats a row (native_expert_i8_scratch_bytes: 576 bytes
+// a row at n_ff 512, its rounding and its per-expert ints, all under 1024).  Same kernels, same values; the prompt path borrows
+// less of the expert cache.  A longer chunk whose layer would leave the int8 kernels stops with an error.
+constexpr int64_t kSlimTokens = 1024;
+constexpr int64_t kSlimRow = 256;
+static_assert(kSlimRow * 4 >= (int64_t) (kFF / 32) * 36 + 255 + 8, "one row alone holds its q8_1, the rounding and two bounds");
+bool pf_i8_slim() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_PF_I8_SLIM"); return v != nullptr && v[0] == '1'; }();
+    if (!env) return false;
+    const char* why = nullptr;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) why = "not a native pack";
+    else if (mmq_plan().any) why = "a build with MMQ or fused layers";
+    else if (pf_wmma()) why = "STRATA_PF_WMMA";
+    for (size_t l = 0; why == nullptr && l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+        if (f.tail_off || f.had_gu || f.had_d || L.up_off != f.up_off || L.down_off != f.down_off || L.bytes != f.bytes ||
+            f.n_embd != N || f.n_ff != kFF || !strata::kernels::native_expert_i8_prompt(L, strata::kernels::kI8MinGroupEntries))
+            why = "a layer that is not on the int8 kernels";
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        if (why) std::fprintf(stderr, "strata prefill: STRATA_PF_I8_SLIM=1 is ignored: %s\n", why);
+        else std::fprintf(stderr, "strata prefill: STRATA_PF_I8_SLIM=1: the FP16 expert buffers are sized for %lld tokens, the int8 scratch at %lld bytes a row\n",
+                          (long long) kSlimTokens, (long long) kSlimRow * 4);
+    }
+    return why == nullptr;
+}
 // STRATA_PF_GROUP_SCRATCH=1 (opt-in): on a layout whose every layer takes MMQ (no fused experts, no FP16 fallback or pf_wmma), the
 // gate/up output, its SwiGLU and its q8_1 copy (GU, H, Hq) hold one expert group's rows instead of the whole chunk's:
 // a group's products read them and are done with them before the next group starts, so the products and the bits are
@@ -2884,6 +2916,9 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
     }
+    if (!fused && pf_i8_slim())
+        return {std::max<size_t>(std::min<size_t>(T, (size_t) kSlimTokens) * K * kFF2, T * K * (size_t) kSlimRow), T * K * kFF,
+                mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};   // (H, Xq, Hq: not taken without MMQ)
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
@@ -2894,6 +2929,11 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }
+/// Tokens the FP16 expert path's Xs and Hh hold.
+size_t fp16_tokens(size_t T, bool fused) {
+    if (!fused && pf_i8_slim()) return std::min<size_t>(T, (size_t) kSlimTokens);
+    return (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, tail);
@@ -2901,7 +2941,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     // the FP16 path's Xs / Hh: in a fused layout the tail below the stream floor only (fp16_rows_rule.hpp), like GU / H / Hq above
-    const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
+    const size_t Tf = fp16_tokens(T, fused);
     if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * kFF, ok);
@@ -3508,6 +3548,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
+        m.i8_slim = !fz && pf_i8_slim();
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
@@ -3563,7 +3604,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
-        const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
+        const size_t Tf = fp16_tokens(T, fz);   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
@@ -8707,6 +8748,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (i8_l) c.groups_i8 += i8_groups;
                             }
                         }
+                        if (m.i8_slim && (int64_t) T > kSlimTokens && !(i8_l && !i8_few) && !order.empty()) {
+                            err = "prefill: STRATA_PF_I8_SLIM: layer " + std::to_string((long long) l) + " left the int8 kernels at a chunk of " +
+                                  std::to_string((long long) T) + " tokens";
+                            return false;
+                        }
+                        const int64_t gu_row = m.i8_slim ? kSlimRow : (int64_t) kFF2;   // floats of GU a routed row has
                         if (i8_count_on()) {   // every layer that reaches here: its routed entries and where they ran
                             I8Count& c = i8_count();
                             ++c.layers;
@@ -9572,7 +9619,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                  // other (Tesla V100, experts streamed: 2,048 / 8,192-token prompts 1.6 / 1.4 times 0.1.58's time, STRATA_PREFILL_TIMING
                                                                  // "gemm gate/up" 2,753 ms at 2,047 tokens against MMQ's 1,201 ms; MMQ uploads nothing per group).  Same bytes.
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
-                                                                 m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, kFF2, m.Dm, N, m.cs, &i8_nr, &i8_ne,
+                                                                 m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, gu_row, m.Dm, N, m.cs, &i8_nr, &i8_ne,
                                                                  i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float))) {
                                     std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
                                     std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
@@ -11213,6 +11260,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         }
     }
     if (m.fused_bufs && (n_mmq > 0 || n_fp16 > 0 || n_q4s > 0)) { why = "the fused expert layout with non-fused layers"; return 0; }
+    if (m.i8_slim) { why = "STRATA_PF_I8_SLIM (the FP16 expert buffers are short)"; return 0; }
     if (n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq || !m.ids_identity)) { why = "the MMQ buffers are missing"; return 0; }
     if (n_fp16 > 0) {
         bool dq_ok = true;
