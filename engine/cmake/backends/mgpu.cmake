@@ -31,6 +31,10 @@ macro(strata_mgpu)
     target_link_libraries(strata_mgpu PUBLIC strata_mgpu_core ${_strata_gpu_runtime_target})
 
     add_executable(strata-topo src/mgpu/topo_main.cpp)
+    if(STRATA_ENABLE_HIP AND WIN32)   # hip_compat's mem_get_info lives in strata_core, which this program does not link
+      target_sources(strata-topo PRIVATE src/dsv41/hip/ds4_hip_win_mem.cpp)
+      target_include_directories(strata-topo PRIVATE ${_strata_gpu_include_directories})
+    endif()
     strata_utf8_manifest(strata-topo)
     target_link_libraries(strata-topo PRIVATE strata_mgpu)
 
