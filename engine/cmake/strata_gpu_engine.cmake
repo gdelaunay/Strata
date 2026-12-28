@@ -106,6 +106,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
+                          src/kernels/cuda/rdna2_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu
                           src/kernels/cuda/vhead_bitplane.cu
                           src/kernels/cuda/dense_i8_tc.cu
@@ -288,7 +289,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(STRATA_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/rdna2_mmvq.cu src/kernels/cuda/native_bf16.cu
       src/kernels/cuda/native_gr_norm.cu
       src/kernels/cuda/native_moe.cu
       src/kernels/cuda/native_gdn.cu
@@ -588,6 +589,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
   target_include_directories(dflash2_ring_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_ring_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+  # Qwen4-35B-A3B's dense projections, every decode GEMV of the build: bitwise against native_mmvq, and timed (cold weights)
+  add_executable(rdna2_mmvq_bench EXCLUDE_FROM_ALL src/kernels/rdna2_mmvq_bench.cpp)
+  target_include_directories(rdna2_mmvq_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(rdna2_mmvq_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
   target_include_directories(dflash2_gemm_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_gemm_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
