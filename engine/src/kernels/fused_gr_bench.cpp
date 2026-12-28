@@ -4,6 +4,7 @@
 //     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -54,6 +55,46 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t 
     return out;
 }
 
+bool bench_ck(cudaError_t e, const char* what) {
+    if (e == cudaSuccess) return true;
+    std::fprintf(stderr, "CUDA: %s: %s\n", what, cudaGetErrorString(e));
+    return false;
+}
+
+// Microseconds per call, median of short synchronized batches; -1 on any invalid timing.
+template <typename F>
+double time_batched(F&& call, int iters, cudaStream_t s) {
+    constexpr int batch = 10;
+    if (iters <= 0 || iters % batch != 0) {
+        std::fprintf(stderr, "timing: iters must be a positive multiple of %d\n", batch);
+        return -1;
+    }
+    for (int i = 0; i < 30; ++i) call(i);
+    if (!bench_ck(cudaStreamSynchronize(s), "timing warm-up")) return -1;
+    std::vector<double> samples;
+    samples.reserve((size_t) iters / batch);
+    for (int base = 0; base < iters; base += batch) {
+        cudaEvent_t start = nullptr, end = nullptr;
+        bool ok = bench_ck(cudaEventCreate(&start), "event create start");
+        ok = bench_ck(cudaEventCreate(&end), "event create end") && ok;
+        float ms = 0;
+        if (ok) ok = bench_ck(cudaEventRecord(start, s), "event record start");
+        if (ok) for (int j = 0; j < batch; ++j) call(base + j);
+        if (ok) ok = bench_ck(cudaEventRecord(end, s), "event record end");
+        if (ok) ok = bench_ck(cudaEventSynchronize(end), "event sync");
+        if (ok) ok = bench_ck(cudaEventElapsedTime(&ms, start, end), "event elapsed");
+        if (end && !bench_ck(cudaEventDestroy(end), "event destroy end")) ok = false;
+        if (start && !bench_ck(cudaEventDestroy(start), "event destroy start")) ok = false;
+        if (!ok || !std::isfinite(ms) || !(ms > 0)) {
+            std::fprintf(stderr, "timing: invalid elapsed %.9g ms\n", ms);
+            return -1;
+        }
+        samples.push_back((double) ms / batch);
+    }
+    std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
+    return samples[samples.size() / 2] * 1e3;
+}
+
 int main(int argc, char** argv) {
     // the bench's contract is the default kernels' bitwise hashes; the split read (a default on a 12.0 card since 0.2.7) is another summation order
 #if defined(_WIN32)
@@ -65,7 +106,11 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    const int N = (int) strata::core::kCompiledGeometry.n_embd;
+    const int HC = (int) strata::core::kCompiledGeometry.hc;
+    const int D = N * HC;
+    const int LR = (int) strata::core::kCompiledGeometry.hc_lr;
+    const int TM = K::kFusedGrMaxT;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -97,11 +142,9 @@ int main(int argc, char** argv) {
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
     cudaStream_t s;
-    cudaStreamCreate(&s);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    if (!bench_ck(cudaStreamCreate(&s), "stream")) return 1;
     int failures = 0;
+    int timing_failures = 0;
     for (int T = t_lo; T <= t_hi; ++T)
         for (int apply = 0; apply < 2; ++apply)
             for (int inject = 0; inject < 2; ++inject) {
@@ -137,14 +180,13 @@ int main(int argc, char** argv) {
                 for (int round = 0; round < 3; ++round)
                     for (int f = 0; f < 2; ++f) {
                         K::fused_gr_set_fast(f);
-                        for (int i = 0; i < 20; ++i) K::fused_gr_read_multi(a, T, dxn, s);
-                        cudaEventRecord(e0, s);
-                        for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(a, T, dxn, s);
-                        cudaEventRecord(e1, s);
-                        cudaEventSynchronize(e1);
-                        float ms = 0;
-                        cudaEventElapsedTime(&ms, e0, e1);
-                        us[f] = std::fmin(us[f], 1e3 * ms / iters);
+                        const double t = time_batched([&](int) { K::fused_gr_read_multi(a, T, dxn, s); }, iters, s);
+                        if (t < 0) {
+                            ++timing_failures;
+                            us[f] = -1;
+                        } else {
+                            us[f] = std::fmin(us[f], t);
+                        }
                     }
                 unsigned long long h = 1469598103934665603ull;   // FNV-1a of the outputs: compare across runs (env switches)
                 for (size_t b = 0; b < out[0].size() * 4; ++b) h = (h ^ ((const unsigned char*) out[0].data())[b]) * 1099511628211ull;
@@ -268,13 +310,10 @@ int main(int argc, char** argv) {
                 }
                 cudaStreamSynchronize(s);
             }
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(&as[(size_t) (i % cold_sets) * 8], T, dxn, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
-            cudaMemcpy(hst.data(), dst, hst.size() * 8, cudaMemcpyDeviceToHost);
+            const double read_us = time_batched(
+                [&](int i) { K::fused_gr_read_multi(&as[(size_t) (i % cold_sets) * 8], T, dxn, s); }, iters, s);
+            if (read_us < 0) ++timing_failures;
+            if (!bench_ck(cudaMemcpy(hst.data(), dst, hst.size() * 8, cudaMemcpyDeviceToHost), "copy stamps")) return 1;
             // stamps: 0 start, 1 after norm, 2 after down, 3 after up (a ~1-2 us stamp kernel between each)
             std::vector<double> n_, d_, u_;
             for (int i = 1; i < iters; ++i) {
@@ -283,9 +322,9 @@ int main(int argc, char** argv) {
             }
             auto med = [](std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2] / 1e3; };
             std::printf("COLD(%d sets) fast %d T %d | read %6.1f us (events) | stamps median: norm %5.1f down %5.1f up %5.1f us (incl. a stamp kernel each)\n",
-                        cold_sets, f, T, 1e3 * ms / iters, med(n_), med(d_), med(u_));
+                        cold_sets, f, T, read_us, med(n_), med(d_), med(u_));
         }
     }
-    std::printf("fused_gr_bench: %d differing\n", failures);
-    return failures ? 1 : 0;
+    std::printf("fused_gr_bench: %d differing, %d timing errors\n", failures, timing_failures);
+    return (failures || timing_failures) ? 1 : 0;
 }

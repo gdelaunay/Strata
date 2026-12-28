@@ -19,12 +19,14 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include "ggml.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +41,44 @@
 
 namespace cpu = strata::kernels::cpu;
 namespace K = strata::kernels;
+
+bool expert_bench_ck(cudaError_t e, const char* what) {
+    if (e == cudaSuccess) return true;
+    std::fprintf(stderr, "CUDA: %s: %s\n", what, cudaGetErrorString(e));
+    return false;
+}
+
+// Microseconds per call from GPU wall-clock stamps, with host wall time as an independent control.
+template <typename F>
+double expert_time_stamps(F&& call, int iters, cudaStream_t s) {
+    if (iters <= 0) {
+        std::fprintf(stderr, "timing: iters must be positive\n");
+        return -1;
+    }
+    for (int i = 0; i < 30; ++i) call(i);
+    if (!expert_bench_ck(cudaStreamSynchronize(s), "timing warm-up")) return -1;
+    unsigned long long* stamps = nullptr;
+    if (!expert_bench_ck(cudaMalloc((void**) &stamps, 2 * sizeof(*stamps)), "malloc stamps")) return -1;
+    const auto host_start = std::chrono::steady_clock::now();
+    K::gpu_stamp(stamps, 0, s);
+    for (int i = 0; i < iters; ++i) call(i);
+    K::gpu_stamp(stamps, 1, s);
+    bool ok = expert_bench_ck(cudaStreamSynchronize(s), "timing sync");
+    const auto host_end = std::chrono::steady_clock::now();
+    unsigned long long host_stamps[2] = {0, 0};
+    if (ok) ok = expert_bench_ck(cudaMemcpy(host_stamps, stamps, sizeof(host_stamps), cudaMemcpyDeviceToHost), "copy stamps");
+    if (!expert_bench_ck(cudaFree(stamps), "free stamps")) ok = false;
+    const double host_us = std::chrono::duration<double, std::micro>(host_end - host_start).count() / iters;
+    if (!ok || host_stamps[1] <= host_stamps[0]) {
+        std::fprintf(stderr, "timing: invalid stamp delta %llu -> %llu ns\n",
+                     (unsigned long long) host_stamps[0], (unsigned long long) host_stamps[1]);
+        return -1;
+    }
+    const double gpu_us = (double) (host_stamps[1] - host_stamps[0]) / 1e3 / iters;
+    std::fprintf(stderr, "TIMING_STAMP gpu %.3f host %.3f us/call over %d calls (delta %llu ns)\n",
+                 gpu_us, host_us, iters, (unsigned long long) (host_stamps[1] - host_stamps[0]));
+    return gpu_us;
+}
 
 int nibble_main(int argc, char** argv);
 
@@ -62,11 +102,9 @@ int main(int argc, char** argv) {
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
     const int64_t H = 2048, FF_FULL = 512, FF = FF_FULL;   // q4_lite : NOTRE geometrie (n_embd 2048, n_ff 512 ; etait 2560/640 Flash-Next)
     int failures = 0;
+    int timing_failures = 0;
     cudaStream_t s;
-    cudaStreamCreate(&s);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    if (!expert_bench_ck(cudaStreamCreate(&s), "stream")) return 1;
     for (int l : layers) {
         const strata::TensorInfo* t[3] = {};
         const char* roles[3] = {"gate", "up", "down"};
@@ -156,20 +194,21 @@ int main(int argc, char** argv) {
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
         auto time = [&](int m, int phase) {
-            for (int i = 0; i < 10; ++i) run(m, phase);
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < iters; ++i) run(m, phase);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
-            return 1e3 * ms / iters;
+            return expert_time_stamps([&](int) { run(m, phase); }, iters, s);
         };
         const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * dsz;
         double us[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
         for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
             for (int k = 0; k < 2; ++k)
-                for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p));
+                for (int p = 0; p < 3; ++p) {
+                    const double t = time(k ? mode : mref, p);
+                    if (t < 0) {
+                        ++timing_failures;
+                        us[k][p] = -1;
+                    } else {
+                        us[k][p] = std::fmin(us[k][p], t);
+                    }
+                }
         uint64_t fnv = 1469598103934665603ull;   // FNV-1a of the output bytes: equal hashes across two builds = bitwise equal outputs
         for (size_t i = 0; i < got.size() * 4; ++i) fnv = (fnv ^ reinterpret_cast<const uint8_t*>(got.data())[i]) * 1099511628211ull;
         std::printf("hash %016llx\n", (unsigned long long) fnv);
@@ -187,8 +226,8 @@ int main(int argc, char** argv) {
         cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
-    std::printf("native_expert_bench: %d differing\n", failures);
-    return failures ? 1 : 0;
+    std::printf("native_expert_bench: %d differing, %d timing errors\n", failures, timing_failures);
+    return (failures || timing_failures) ? 1 : 0;
 }
 
 // ------------------------------------------------------------------------------------------------ --nibble
