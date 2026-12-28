@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    const int64_t H = 2048, FF_FULL = 512, FF = FF_FULL;   // q4_lite : NOTRE geometrie (n_embd 2048, n_ff 512 ; etait 2560/640 Flash-Next)
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
