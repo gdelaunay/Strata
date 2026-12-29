@@ -64,7 +64,7 @@ template <int M> __device__ __forceinline__ float xshfl(float v) {   // the valu
 #if defined(__HIPCC__)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, true));   // row_xmask:M; bound_ctrl lets it fold into the add
 #else
     return __shfl_xor_sync(0xffffffffu, v, M);
 #endif
