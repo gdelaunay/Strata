@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/dense_i8_rdna2.hpp"
+#include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #if !defined(__HIPCC__)
 #include "dense_dp4a.cuh"
 #endif
@@ -14,7 +15,6 @@
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
-#include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
 #ifdef STRATA_USE_HIP
@@ -2210,11 +2210,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     i8_x_ = nullptr;
     // STRATA_PF_DENSE_I8=1 (off by default): the weight's own blocks times the decode path's q8_1 activations, on RDNA2.  The
     // activations go to the scratch the FP16 weight would take, as many tokens at a time as it holds.
-#ifdef STRATA_USE_HIP
     const bool repacked = ggml_type == 8 && strata::kernels::native_q8_0_is_inplace(W_blocks);   // STRATA_Q8_INPLACE: no longer GGUF blocks
-#else
-    const bool repacked = false;
-#endif
     if (dense_i8_rdna2_on() && beta == 0.0f && !side_scratch_ && !repacked && dense_i8_rdna2_takes(ggml_type, T, N, K)) {
         const int64_t rows = std::min(T, dense_i8_rdna2_tokens((size_t) scratch_elems_ * 2, K));
         if (rows > 0) {
