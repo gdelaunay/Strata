@@ -7,10 +7,16 @@
 // over copies of the weights that exceed the 32 MB cache (cold, as a layer finds them); the interleaved kernels'
 // time includes the launch that interleaves their input.  The last table sums the calls of one decode window (its
 // layers' formats, head included) on this card.  Exit code 1 if an output of rdna2_mmvq differs (the interleaved kernels
-// add IQ4_XS in the one-column kernel's order, not native_mmvq's: they differ there by design).
+// add IQ4_XS in the one-column kernel's order, not native_mmvq's: they differ there by design).  The last tables compare
+// STRATA_FUSE_LAUNCHES=2's launches with those they replace: a GDN layer's projections and gates (three, one) and the head of
+// the expert half, routing to doorbell and the shared expert (six, three).
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/moe_front_rdna2.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/rdna2_mmvq.hpp"
+#include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace K = strata::kernels;
@@ -64,6 +71,185 @@ void call(Var v, const Case& c, const void* w, const Io& io, int T, cudaStream_t
     } else {
         K::native_mmvq(c.type, w, io.xq, io.y, c.n_in, c.n_out, T, s);
     }
+}
+
+// q/k/v, z and the alpha / beta gates of a GDN layer: the three launches against the one; outputs that differ
+long long gdn_layer(int reps, cudaStream_t s) {
+    constexpr int N = 2048, C = 8192, Z = 4096, H = 32;
+    std::printf("\na GDN layer's projections and gates, us\n%-8s %2s %9s %9s\n", "format", "T", "3 calls", "1 launch");
+    long long bad = 0;
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    std::mt19937 rng(4711);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto floats = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (float& f : v) f = scale * nd(rng);
+        void* p = dev_alloc(n * 4);
+        ck(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice), "floats");
+        return (float*) p;
+    };
+    const auto bf16 = [&](size_t n) {
+        std::vector<uint16_t> v(n);
+        for (uint16_t& h : v) { const float f = 0.02f * nd(rng); uint32_t u; std::memcpy(&u, &f, 4); h = (uint16_t) (u >> 16); }
+        void* p = dev_alloc(n * 2);
+        ck(cudaMemcpy(p, v.data(), n * 2, cudaMemcpyHostToDevice), "bf16");
+        return (uint16_t*) p;
+    };
+    float *x = floats((size_t) 8 * N, 1.f), *dt = floats(H, 1.f), *ssm = floats(H, 1.f);
+    uint16_t *wa = bf16((size_t) H * N), *wb = bf16((size_t) H * N);
+    void* xq = dev_alloc(K::native_q8_1_bytes(N, 8));
+    K::quantize_q8_1_rows(x, 8, N, xq, s);
+    constexpr size_t OUT = (size_t) 8 * (C + Z + 2 * H);
+    float* y = (float*) dev_alloc(OUT * 4);
+    for (const auto& [type, bytes, name, second] : {std::tuple{12, 144, "Q4_K", 2}, std::tuple{13, 176, "Q5_K", 2}, std::tuple{23, 136, "IQ4_XS", 0}}) {
+        const size_t wbytes = (size_t) (C + Z) * (N / 256) * bytes;
+        std::vector<uint8_t> b(wbytes);
+        for (size_t i = 0; i + 4 <= wbytes; i += 4) { const uint32_t r = rng(); std::memcpy(&b[i], &r, 4); }
+        for (size_t k = 0; k < wbytes / bytes; ++k)
+            for (int at : {0, second}) { const uint16_t h = (uint16_t) (((5u + rng() % 5u) << 10) | (rng() & 0x3ffu)); std::memcpy(&b[k * bytes + at], &h, 2); }
+        std::vector<void*> w(reps > 0 ? (size_t(64) << 20) / wbytes + 1 : 1);
+        for (void*& p : w) { p = dev_alloc(wbytes); ck(cudaMemcpy(p, b.data(), wbytes, cudaMemcpyHostToDevice), "weights"); }
+        for (int T = 2; T <= 8; ++T) {
+            const auto run = [&](bool one, const void* wq) {
+                const void* wz = (const uint8_t*) wq + (size_t) C * (N / 256) * bytes;
+                float *z = y + (size_t) T * C, *gate = z + (size_t) T * Z, *beta = gate + (size_t) T * H;
+                if (one) {
+                    const K::GdnProj p{wq, wz, xq, y, z, N, C, Z, x, wa, wb, dt, ssm, gate, beta};
+                    if (!K::rdna2_gdn_proj(p, type, type, N, H, T, s)) { std::printf("not taken\n"); std::exit(1); }
+                } else {
+                    bool ok = K::rdna2_mmvq(type, wq, xq, y, N, C, T, s);   // what native_mmvq runs, but for a Pascal card's Q4_K
+                    K::gdn_ab_multi(x, wa, wb, dt, ssm, gate, beta, N, H, T, s);
+                    ok = K::rdna2_mmvq(type, wz, xq, z, N, Z, T, s) && ok;
+                    if (!ok) { std::printf("not taken\n"); std::exit(1); }
+                }
+            };
+            K::rdna2_mmvq_tune(2);
+            std::vector<uint32_t> o[2];
+            double us[2] = {};
+            for (int one = 0; one < 2; ++one) {
+                o[one].resize((size_t) T * (C + Z + 2 * H));
+                ck(cudaMemset(y, 0xff, OUT * 4), "memset");
+                run(one, w[0]);
+                ck(cudaStreamSynchronize(s), "run");
+                ck(cudaMemcpy(o[one].data(), y, o[one].size() * 4, cudaMemcpyDeviceToHost), "read");
+            }
+            size_t n = 0;
+            for (size_t i = 0; i < o[0].size(); ++i) n += o[0][i] != o[1][i];
+            bad += n != 0;
+            std::vector<double> t[2];
+            for (int round = 0; reps > 0 && round < 5; ++round)
+                for (int one = 0; one < 2; ++one) {
+                    for (int i = 0; i < 4; ++i) run(one, w[i % w.size()]);
+                    ck(cudaEventRecord(e0, s), "record");
+                    for (int i = 0; i < reps; ++i) run(one, w[i % w.size()]);
+                    ck(cudaEventRecord(e1, s), "record");
+                    ck(cudaEventSynchronize(e1), "wait");
+                    float ms = 0;
+                    ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                    t[one].push_back(1000.0 * ms / reps);
+                }
+            for (int one = 0; one < 2 && reps > 0; ++one) { std::sort(t[one].begin(), t[one].end()); us[one] = t[one][2]; }
+            std::printf("%-8s %2d %9.1f %9.1f", name, T, us[0], us[1]);
+            if (n) std::printf("  %zu outputs differ!", n);
+            std::printf("\n");
+        }
+        for (void* p : w) cudaFree(p);
+    }
+    return bad;
+}
+
+// the head of the expert half: router, top k, doorbell with the plan, shared expert; outputs that differ
+long long expert_head(int reps, cudaStream_t s) {
+    constexpr int N = 2048, F = 512, E = 256, TOP = 8, CAP = 8 * TOP;
+    std::printf("\nthe head of the expert half, us\n%2s %9s %9s\n", "T", "6 calls", "3");
+    long long bad = 0;
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto up = [&](const void* p, size_t n) { void* d = dev_alloc(n); ck(cudaMemcpy(d, p, n, cudaMemcpyHostToDevice), "upload"); return d; };
+    std::vector<float> xh((size_t) 8 * N);
+    for (float& f : xh) f = nd(rng);
+    std::vector<uint16_t> wr((size_t) (E + 1) * N);
+    for (uint16_t& h : wr) { const float f = 0.03f * nd(rng); uint32_t u; std::memcpy(&u, &f, 4); h = (uint16_t) (u >> 16); }
+    std::vector<uint8_t> q((size_t) 3 * F * N / 32 * 34);
+    for (size_t i = 0; i < q.size(); ++i) q[i] = (uint8_t) rng();
+    for (size_t i = 0; i < q.size(); i += 34) { const uint16_t h = (uint16_t) ((4u + rng() % 3u) << 10 | (rng() & 0x3ffu)); std::memcpy(&q[i], &h, 2); }
+    std::vector<int32_t> resident(E);
+    for (int32_t& r : resident) r = rng() % 5 ? (int32_t) (rng() % 4000) : -1;
+    float* x = (float*) up(xh.data(), xh.size() * 4);
+    uint16_t* w = (uint16_t*) up(wr.data(), wr.size() * 2);
+    const int32_t* res = (const int32_t*) up(resident.data(), E * 4);
+    void* xq = dev_alloc(K::native_q8_1_bytes(N, 8));
+    K::quantize_q8_1_rows(x, 8, N, xq, s);
+    std::vector<void*> sh(reps > 0 ? (size_t(64) << 20) / q.size() + 1 : 1);
+    for (void*& p : sh) p = up(q.data(), q.size());
+    constexpr size_t WORDS = (size_t) 8 * (E + 1 + 2 * F + F / 32 * 9 + N + 2 * TOP + N + TOP) + 4 + 4096;
+    uint32_t* o = (uint32_t*) dev_alloc(WORDS * 4);
+    for (int T = 2; T <= 8; ++T) {
+        const auto run = [&](bool fused, const void* weights) {
+            const uint8_t* g = (const uint8_t*) weights;
+            const size_t part = q.size() / 3;
+            uint32_t* p = o;
+            const auto take = [&](size_t n) { uint32_t* r = p; p += 8 * n; return r; };
+            K::MoeFront f{};
+            f.n = T; f.k = TOP; f.x = x; f.xq = xq; f.w_router = w; f.w_gate = w + (size_t) E * N;
+            f.logits = (float*) take(E); f.gate_logit = (float*) take(1);
+            f.sh_gate = g; f.sh_up = g + part; f.sh_down = g + 2 * part;
+            f.gate = (float*) take(F); f.up = (float*) take(F); f.sh_xq = take(F / 32 * 9); f.shared = (float*) take(N);
+            f.ids = (int*) take(TOP); f.weights = (float*) take(TOP); f.x_out = (float*) take(N); f.ids_out = (int32_t*) take(TOP);
+            f.seq = p; f.plan = (int32_t*) p + 4;   // holds 8-byte pointers
+            f.res = res; f.cache_base = nullptr; f.slot_off = nullptr; f.blob = 1 << 20; f.capx = CAP; f.mark = T % 2 != 0;
+            if (fused) {
+                if (!K::moe_front_rdna2(f, s)) { std::printf("not taken\n"); std::exit(1); }
+                return;
+            }
+            if (!K::bf16_gemv_fp32_mmvf_multi_aux(x, N, f.w_router, f.logits, E, N, E, T, f.w_gate, f.gate_logit, 1, s, true)) { std::printf("no router product\n"); std::exit(1); }
+            K::router_top10(f.logits, T, E, TOP, f.ids, f.weights, s);
+            if (!K::doorbell_hits_plan(x, f.ids, (int64_t) T * N, T * TOP, TOP, f.x_out, f.ids_out, f.seq, res, E, f.cache_base, f.slot_off, f.blob, f.plan, f.capx, f.mark, s)) {
+                std::printf("no doorbell\n");
+                std::exit(1);
+            }
+            if (!K::native_mmvq_pair(8, f.sh_gate, f.sh_up, xq, f.gate, f.up, N, F, T, s)) {
+                K::native_mmvq(8, f.sh_gate, xq, f.gate, N, F, T, s);
+                K::native_mmvq(8, f.sh_up, xq, f.up, N, F, T, s);
+            }
+            K::native_swiglu_quantize_q8_1(f.gate, f.up, f.sh_xq, F, T, s);
+            K::native_mmvq(8, f.sh_down, f.sh_xq, f.shared, F, N, T, s);
+        };
+        std::vector<uint32_t> got[2];
+        for (int fused = 0; fused < 2; ++fused) {
+            got[fused].resize(WORDS);
+            ck(cudaMemset(o, 0, WORDS * 4), "memset");
+            run(fused, sh[0]);
+            ck(cudaStreamSynchronize(s), "run");
+            ck(cudaMemcpy(got[fused].data(), o, WORDS * 4, cudaMemcpyDeviceToHost), "read");
+        }
+        size_t n = 0;
+        for (size_t i = 0; i < WORDS; ++i) n += got[0][i] != got[1][i];
+        bad += n != 0;
+        double us[2] = {};
+        std::vector<double> t[2];
+        for (int round = 0; reps > 0 && round < 5; ++round)
+            for (int fused = 0; fused < 2; ++fused) {
+                for (int i = 0; i < 4; ++i) run(fused, sh[i % sh.size()]);
+                ck(cudaEventRecord(e0, s), "record");
+                for (int i = 0; i < reps; ++i) run(fused, sh[i % sh.size()]);
+                ck(cudaEventRecord(e1, s), "record");
+                ck(cudaEventSynchronize(e1), "wait");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                t[fused].push_back(1000.0 * ms / reps);
+            }
+        for (int fused = 0; fused < 2 && reps > 0; ++fused) { std::sort(t[fused].begin(), t[fused].end()); us[fused] = t[fused][2]; }
+        std::printf("%2d %9.1f %9.1f", T, us[0], us[1]);
+        if (n) std::printf("  %zu words differ!", n);
+        std::printf("\n");
+    }
+    return bad;
 }
 
 }  // namespace
@@ -190,6 +376,8 @@ int main(int argc, char** argv) {
             std::printf("\n");
         }
     }
+    bad += gdn_layer(reps, s);
+    bad += expert_head(reps, s);
     std::printf("\nrdna2_mmvq_bench: rdna2 %s (%lld outputs differ, marked !)\n", bad ? "DIFFERENT" : "bitwise ok", bad);
     return bad ? 1 : 0;
 }

@@ -33,6 +33,8 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "gdn_ab.cuh"
+#include "hits_plan.cuh"
 
 namespace strata::kernels {
 namespace {
@@ -152,119 +154,6 @@ __global__ void gdn_conv_commit_groups_kernel(GdnGroups groups, long long conv_o
     hist[c * 3 + 2] = seq[2];
 }
 #endif  // !__HIPCC__
-
-// `fast` of gdn_ab_body: bit 0 = STRATA_SMALL_UNR bit 1 (gdn_ab_fast).  The q4_lite 2048-wide read (STRATA_Q4_OPT) takes it on CUDA, as before.  A
-// HIP q4_lite build compiles it only for the STRATA_RDNA23 cards: there it also needs bit 1 (2), which gdn_ab_fast sets when q4_opt_enabled(), so
-// every other AMD card reads a 2048-wide row as a build without the macro did.
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-#define STRATA_GDN_AB_Q4W(fast) (((fast) & 2) != 0)
-#else
-#define STRATA_GDN_AB_Q4W(fast) ((fast) != 0)
-#endif
-
-template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
-__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                          const uint16_t* __restrict__ wb,
-                                                          const float* __restrict__ dt,
-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
-    const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (row >= 2 * h_v) return;
-    const bool is_beta = row >= h_v;
-    const int r = is_beta ? row - h_v : row;
-    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width (2048, eight passes), the same FMAs in the same order as the loop below
-    if (STRATA_GDN_AB_Q4W(fast) && n == 2048) {
-#pragma unroll
-        for (int jj = 0; jj < 8; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
-    } else
-#endif
-    if (fast != 0 && n == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
-        // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
-        // order (pass ascending, token inside): bitwise the loop below.
-#pragma unroll
-        for (int jj = 0; jj < 10; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
-    } else
-    for (int j = lane; j < n / 8; j += 32) {
-        const uint4 wv = __ldg(w4 + j);
-        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-        const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (!EXACT_T && t >= T) break;
-            const float* xt = x + (size_t) t * n;
-            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-            float a = acc[t];
-            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-            acc[t] = a;
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-        if (!EXACT_T && t >= T) break;
-        float a = acc[t];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane != 0) continue;
-        if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
-        } else {
-            const float v = a + dt[r];
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
-            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
-        }
-    }
-}
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
 __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
@@ -4350,92 +4239,6 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 #endif   // !__HIPCC__ for router_gemv_and_plan_256x8_kernel
 #endif   // STRATA_Q4_OPT
 
-// the body of resident_hits_plan_kernel, shared with doorbell_hits_plan_kernel (NT threads, every one in every barrier)
-template <int NT>
-__device__ __forceinline__ void resident_hits_plan_body(int32_t eid, int32_t slot, int n, int k,
-                                                        const uint8_t* cache_base, const unsigned long long* slot_off,
-                                                        long long blob, int32_t* __restrict__ pl, long long capx) {
-    constexpr int NW = NT / 32;
-    __shared__ int32_t s_ids[NT];
-    __shared__ int32_t s_excl[NT];
-    __shared__ int32_t s_wsum[NW];
-    const int tid = threadIdx.x;
-
-    s_ids[tid] = slot >= 0 ? eid : -1;
-    __syncthreads();
-
-    int first_j = tid;
-    int rank_in_group = 0;
-    int count_same = 0;
-    const bool hit = (tid < n && slot >= 0);
-    if (hit) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < tid) ++rank_in_group;
-                ++count_same;
-            }
-        }
-    }
-    const bool is_first = (hit && first_j == tid);
-    const int my_cnt = is_first ? count_same : 0;
-    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    int pref = my_pack;
-#pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        const int up = __shfl_up_sync(0xffffffffu, pref, d);
-        if (lane >= d) pref += up;
-    }
-    s_excl[tid] = pref - my_pack;
-    if (lane == 31) s_wsum[warp] = pref;
-    __syncthreads();
-
-    int32_t* counts = pl;
-    int32_t* start = pl + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
-    int32_t* start2 = pl + ptr_off + 4 * capx;
-
-    if (is_first) {
-        int tot = s_excl[tid];
-#pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < warp) tot += s_wsum[w];
-        }
-        const int grp_idx = tot & 0xffff;
-        const int ent_start = tot >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[grp_idx] = ent_start;
-    }
-    if (hit) {
-        const int fj_warp = first_j >> 5;
-        int fj_tot = s_excl[first_j];
-#pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < fj_warp) fj_tot += s_wsum[w];
-        }
-        const int out_idx = (fj_tot >> 16) + rank_in_group;
-        dst[out_idx] = tid;
-        tok[out_idx] = tid / k;
-    }
-    if (tid == 0) {
-        int tot = 0;
-#pragma unroll
-        for (int w = 0; w < NW; ++w) tot += s_wsum[w];
-        const int groups = tot & 0xffff;
-        const int entries = tot >> 16;
-        start[groups] = entries;
-        start2[0] = entries;
-        counts[0] = groups;
-        counts[1] = entries;
-        counts[2] = 0;
-    }
-}
-
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
@@ -4446,9 +4249,6 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     resident_hits_plan_body<NT>(eid, eid >= 0 && eid < n_expert ? res[eid] : -1, n, k, cache_base, slot_off, blob, pl, capx);
 }
 
-// STRATA_FUSE_LAUNCHES: doorbell_publish_res, then resident_hits_plan, in one launch.  mark: a published id carries kPublishedHit
-// where this plan computes it on the card; the table may change under this kernel then (--pipeline-windows), so an expert's
-// first row reads it for all of them, once
 template <int NT>
 __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                                                 int nx, int n, int k, float* x_out, int32_t* ids_out, uint32_t* seq,
@@ -4456,35 +4256,7 @@ __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __r
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
                                                                 int32_t* __restrict__ pl, long long capx, bool mark) {
-    const int tid = threadIdx.x;
-    const int32_t id = tid < n ? ids[tid] : -1;
-    int32_t slot = id >= 0 && id < n_expert ? res[id] : -1;
-    if (mark) {
-        __shared__ int32_t s_id[NT], s_slot[NT];
-        s_id[tid] = id;
-        s_slot[tid] = slot;
-        __syncthreads();
-        int j = 0;
-        while (j < tid && s_id[j] != id) ++j;
-        slot = s_slot[j];
-    }
-    int any_miss = 0;
-    if (tid < n) {
-        ids_out[tid] = mark && slot >= 0 ? id | kPublishedHit : id;
-        if (slot < 0) any_miss = 1;
-    }
-    if (__syncthreads_or(any_miss)) {
-        const float4* x4 = reinterpret_cast<const float4*>(x);
-        float4* o4 = reinterpret_cast<float4*>(x_out);
-        for (int i = tid; i < nx / 4; i += NT) o4[i] = x4[i];
-    }
-    __threadfence_system();
-    __syncthreads();
-    if (tid == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-        __threadfence_system();
-    }
-    resident_hits_plan_body<NT>(id, slot, n, k, cache_base, slot_off, blob, pl, capx);
+    doorbell_hits_plan_body<NT>(x, ids, nx, n, k, x_out, ids_out, seq, res, n_expert, cache_base, slot_off, blob, pl, capx, mark);
 }
 
 template <int NT>
