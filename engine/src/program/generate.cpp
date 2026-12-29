@@ -18619,6 +18619,30 @@ int main(int argc, char** argv) {
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
         std::vector<ConvCheckpoint> checks;
+        // STRATA_ASIDE=N (off by default; 8192 is a good value): a short request of another conversation (a title, a summary) no longer costs the
+        // long one (N tokens or more) it interrupts its whole K/V.  With --kv-resident the K/V is in pinned RAM and a new conversation only
+        // writes over its first cells, so those, the indexer and the running state are set aside, and put back when the
+        // long conversation goes on.  A parked copy (--conversation-cache-mib) holds all of it and needs GiBs of free RAM.
+        struct Aside {
+            bool held = false, cvec = false;
+            int64_t cells = 0;                 // what the other conversation may write
+            ConvCheckpoint live;               // the running state, with one part per later stage
+            std::vector<ConvCheckpoint> checks;
+            std::vector<std::vector<strata::core::ConversationKv>> kv;   // per stage, the draft layer's last
+        } aside;
+        static const int64_t aside_min = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ASIDE"); return v != nullptr ? std::atoll(v) : 0; }();
+        // Every K/V an aside covers, in one order for the save and the restore.
+        auto aside_each = [&](const std::function<bool(size_t stage, const strata::core::QsaState&, bool index)>& f) -> bool {
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                const strata::core::SessionState& s = k == 0 ? ss : stages[k - 1]->ss;
+                for (int64_t j = 0; j < s.qsa_alloc; ++j)
+                    if (!f(k, s.qsa_states[s.qsa_ord0 + j], true)) return false;
+                if (use_mtp && k == (mtp_first ? 0 : stages.size()) && !f(k, mtp.kv_state(), false)) return false;
+            }
+            return true;
+        };
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -27983,6 +28007,7 @@ int main(int argc, char** argv) {
                 const size_t n_checks = checks.size();
                 live_ok = false;
                 checks.clear();
+                aside = {};
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
                 size_t n_slots = 0, n_running = 0;
@@ -28011,6 +28036,49 @@ int main(int argc, char** argv) {
                                      "not kept after their reply); reading this prompt from token 0\n", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
+            }
+            if (aside.held) {
+                auto common = [&](const std::vector<int32_t>& l, const std::vector<ImgKey>& li, const std::vector<ConvCheckpoint>& cks) {
+                    int64_t best = starts_with(l, li) ? (int64_t) l.size() : 0;
+                    for (const ConvCheckpoint& c : cks)
+                        if ((int64_t) c.ids.size() > best && starts_with(c.ids, c.imgs)) best = (int64_t) c.ids.size();
+                    return best;
+                };
+                const int64_t here = live_ok ? common(live, live_imgs, checks) : 0;
+                const int64_t there = want_cvec == aside.cvec ? common(aside.live.ids, aside.live.imgs, aside.checks) : 0;
+                // written past what was set aside (a longer reply than planned), or a session of unknown extent
+                const bool lost = !live_ok || (int64_t) live.size() + 256 > aside.cells;
+                if (!lost && there > here) {
+                    const auto t0 = Clock::now();
+                    const int64_t upto = (int64_t) aside.live.ids.size();
+                    std::vector<size_t> at(stages.size() + 1, 0);
+                    bool ok = aside_each([&](size_t k, const strata::core::QsaState& q, bool index) {
+                        const auto& kv = aside.kv[k][at[k]++];
+                        return q.kv_mode != 0 && q.kv_ring_cells <= 0
+                                   ? strata::core::conversation_kv_head_restore(kv, q, g, aside.cells, upto, index, err)
+                                   : strata::core::conversation_kv_restore(kv, q, g, upto, index, err);
+                    }) && checkpoint_restore(aside.live, ss, g);
+                    for (size_t i = 0; ok && i < stages.size(); ++i) {
+                        const strata::core::OnDevice on(stages[i]->dev);
+                        ok = checkpoint_restore(aside.live.stage_parts[i], stages[i]->ss, g) && cudaDeviceSynchronize() == cudaSuccess;
+                    }
+                    if (!ok) {   // the session is half written: never decode from it
+                        std::printf("ERR putting a conversation back: %s\n", err.c_str());
+                        return 1;
+                    }
+                    live = std::move(aside.live.ids);
+                    live_imgs = std::move(aside.live.imgs);
+                    checks = std::move(aside.checks);
+                    cvec_cached = aside.cvec;
+                    tail_ckpt_len = -1;
+                    aside = {};
+                    std::fprintf(stderr, "strata serve: aside: %lld tokens are back in %.1f ms\n", (long long) upto,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                } else if (lost || n + 256 > aside.cells) {
+                    std::fprintf(stderr, "strata serve: aside: %lld tokens dropped (%s)\n", (long long) aside.live.ids.size(),
+                                 lost ? "their cells were written over" : "this prompt needs their cells");
+                    aside = {};
+                }
             }
             int64_t resume = 0;
             bool from_live = false;
@@ -29386,6 +29454,72 @@ int main(int argc, char** argv) {
 #endif
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            if (aside_min > 0 && !aside.held && live_ok && !from_live && (int64_t) live.size() >= aside_min && live_imgs.empty() && req_imgs.empty() &&
+                !conversations.enabled() && bslot_ss.empty() && !kvg.on && !strata::core::qsa_kv_host_shrink_on()) {
+                // a reply longer than 4096 tokens gives the conversation up (as without the switch)
+                const int64_t cells = n + std::min<int64_t>(max_new, 4096) + 256;
+                bool fits = cells * 4 <= (int64_t) live.size();
+                for (size_t k = 0; fits && k <= stages.size(); ++k) {
+                    const strata::core::SessionState& s = k == 0 ? ss : stages[k - 1]->ss;
+                    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                        const strata::core::QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+                        fits = fits && q.kv_mode != 0 && !q.shared_kv && q.kv_ring_cells <= 0;
+                    }
+                }
+                if (fits) try {
+                    const auto t0 = Clock::now();
+                    const int64_t upto = (int64_t) live.size();
+                    Aside a;
+                    a.cells = cells;
+                    a.cvec = cvec_cached;
+                    a.kv.resize(stages.size() + 1);
+                    a.live.stage_parts.resize(stages.size());
+                    bool ok = aside_each([&](size_t k, const strata::core::QsaState& q, bool index) {
+                        auto& kv = a.kv[k].emplace_back();
+                        return q.kv_mode != 0 && q.kv_ring_cells <= 0
+                                   ? strata::core::conversation_kv_head_save(kv, q, g, cells, upto, index, err)
+                                   : strata::core::conversation_kv_save(kv, q, g, upto, index, err);
+                    }) && checkpoint_save(a.live, ss, g);
+                    for (size_t i = 0; ok && i < stages.size(); ++i) {
+                        const strata::core::OnDevice on(stages[i]->dev);
+                        ok = checkpoint_save(a.live.stage_parts[i], stages[i]->ss, g);
+                    }
+                    if (ok) {
+                        // of its checkpoints, the root and the last two (133 MB each on Qwen4): RAM as before, not more
+                        a.live.ids = live;
+                        a.live.imgs = live_imgs;
+                        std::sort(checks.begin(), checks.end(), [](const auto& x, const auto& y) { return x.ids.size() < y.ids.size(); });
+                        auto keep = [&](size_t i) { return i == 0 || i + 2 >= checks.size(); };
+                        for (size_t i = 0; i < checks.size(); ++i)   // the copies first: an allocation that fails leaves `checks` whole
+                            if (keep(i) && (int64_t) checks[i].ids.size() <= resume && starts_with(checks[i].ids, checks[i].imgs))
+                                a.checks.push_back(checks[i]);
+                        a.checks.reserve(3);
+                        size_t w = 0;
+                        for (size_t i = 0, n_checks = checks.size(); i < n_checks; ++i) {
+                            if ((int64_t) checks[i].ids.size() <= resume && starts_with(checks[i].ids, checks[i].imgs)) {
+                                if (w != i) checks[w] = std::move(checks[i]);
+                                ++w;
+                            } else if (keep(i)) {
+                                a.checks.push_back(std::move(checks[i]));
+                            }
+                        }
+                        checks.resize(w);
+                        a.held = true;
+                        size_t bytes = a.live.bytes();
+                        for (const auto& st : a.kv) for (const auto& kv : st) bytes += kv.bytes();
+                        aside = std::move(a);
+                        std::fprintf(stderr, "strata serve: aside: %lld tokens set aside for a prompt of %lld in %.1f ms (%zu MiB and %zu "
+                                             "checkpoints; the first %lld cells)\n", (long long) upto, (long long) n,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), bytes >> 20,
+                                     aside.checks.size(), (long long) cells);
+                    } else {
+                        std::fprintf(stderr, "strata serve: aside: not set aside (%s)\n", err.c_str());
+                        err.clear();
+                    }
+                } catch (const std::bad_alloc&) {   // (the session was only read)
+                    std::fprintf(stderr, "strata serve: aside: not set aside (no RAM)\n");
+                }
+            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {

@@ -37,6 +37,13 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 // restore followed by a rewind to a checkpoint.
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool include_index, std::string& error);
+// STRATA_ASIDE: the part of a streamed state (kv_mode != 0) that another conversation of at most `cells` tokens writes
+// over: the first `cells` cells of the host pools, and the whole indexer for `upto` tokens (a new conversation clears
+// it).  The host cells past `cells` stay where they are; restore puts the saved part back beside them.
+bool conversation_kv_head_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g, int64_t cells,
+                               int64_t upto, bool include_index, std::string& error);
+bool conversation_kv_head_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                  int64_t cells, int64_t upto, bool include_index, std::string& error);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.

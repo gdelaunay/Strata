@@ -903,6 +903,61 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     return refresh_residency(st, g, upto, error);
 }
 
+namespace {
+// The parts of a conversation of `upto` tokens that one of `cells` tokens writes over (conversation_kv_head_save).
+bool head_layout(const QsaState& st, const ModelGeometry& g, int64_t cells, int64_t upto, bool index, Layout& l,
+                 std::string& error) {
+    Layout whole{};
+    if (st.kv_mode == 0 || st.shared_kv || st.kv_ring_cells > 0 || cells <= 0 || cells > upto) {
+        error = "conversation snapshot: this K/V has no head to set aside";
+        return false;
+    }
+    if (!layout(st, g, cells, index, l, error) || !valid(st, l, cells, error) ||
+        !layout(st, g, upto, index, whole, error) || !valid(st, whole, upto, error)) return false;
+    l.pooled = whole.pooled;
+    l.pooled_rows = whole.pooled_rows;
+    return true;
+}
+} // namespace
+
+bool conversation_kv_head_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t cells,
+                               int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!head_layout(st, g, cells, upto, index, l, error)) return false;
+    image.format = l.format; image.cells = l.cells; image.heads = g.n_head_kv; image.head_dim = g.head_dim;
+    image.page_size = l.page_size; image.pooled_rows = l.pooled_rows; image.idx_dim = g.idx_key_dim;
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        if (sizes[i] > 0 && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
+        dst[i]->resize(sizes[i]);
+        if (sizes[i] > 0 && !dst[i]->visit(0, sizes[i], [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, static_cast<const uint8_t*>(src[i]) + at, n, error);
+            })) return false;
+    }
+    return true;
+}
+
+bool conversation_kv_head_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t cells,
+                                  int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!head_layout(st, g, cells, upto, index, l, error)) return false;
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < src.size(); ++i)
+        if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+    const auto dst = pools(st);
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (sizes[i] > 0 && dst[i] == nullptr) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] > 0 && !src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+            })) return false;
+    }
+    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+    return refresh_residency(st, g, upto, error);
+}
+
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
