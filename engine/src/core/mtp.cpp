@@ -292,6 +292,7 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
     if (dense4_) cudaFree(dense4_);
+    if (hc_q8_) cudaFree(hc_q8_);
     for (int tr = 0; tr < 2; ++tr) {
         for (auto& e : round_exec_[tr]) if (e) cudaGraphExecDestroy(e);
         for (auto& e : step_exec_[tr]) if (e) cudaGraphExecDestroy(e);
@@ -396,6 +397,30 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
     return false;
 #endif
+}
+
+// STRATA_MTP_HC_Q8=1 (off by default): the draft layer reads its three hyper-connections as Q8_0, as STRATA_HC_Q8=1 does for the
+// verify window: 4.25 MiB a read instead of 8, on the same kernels.  The drafts may change; every draft is still verified.
+bool MtpDrafter::make_hc_q8(std::string& err) {
+    const char* v = std::getenv("STRATA_MTP_HC_Q8");
+    const int64_t D = g_->hc * g_->n_embd, LR = g_->hc_lr;
+    if (v == nullptr || std::atoi(v) == 0 || D % 32 != 0 || LR % 32 != 0 || !strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, LR)) return true;
+    static const char* const names[6] = {"attn_hyper_connection.input_mix_weight_down.weight", "attn_hyper_connection.input_mix_weight_up.weight",
+                                         "mlp_hyper_connection.input_mix_weight_down.weight", "mlp_hyper_connection.input_mix_weight_up.weight",
+                                         "hyper_connection_mixer.input_mix_weight_down.weight", "hyper_connection_mixer.input_mix_weight_up.weight"};
+    const int64_t blocks = D / 32 * LR;
+    hc_q8_part_ = (size_t) blocks * 34;
+    if (cudaMalloc((void**) &hc_q8_, 6 * hc_q8_part_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        hc_q8_ = nullptr;
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_HC_Q8=1 is off: no room for %.0f MiB\n", 6.0 * (double) hc_q8_part_ / 1048576.0);
+        return true;
+    }
+    for (int i = 0; i < 6; ++i) strata::kernels::fused_gr_quantize_q8_0(bf16(names[i]), hc_q8_ + (size_t) i * hc_q8_part_, blocks, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: STRATA_MTP_HC_Q8: the copies failed"; return false; }
+    vram_ += 6 * hc_q8_part_;
+    std::fprintf(stderr, "strata mtp: STRATA_MTP_HC_Q8=1: the draft layer's hyper-connections as Q8_0 (%.0f MiB)\n", 6.0 * (double) hc_q8_part_ / 1048576.0);
+    return true;
 }
 
 // --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format)
@@ -1141,6 +1166,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
     }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
+    if (shared == nullptr && !make_hc_q8(err)) return false;
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights%s, %.0f MiB of private state and buffers\n",
                      owns_arena_ ? "" : " and scratch (STRATA_MTP_SLIM=1)", (double) vram_ / 1048576.0);
@@ -1908,6 +1934,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[k].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[k].eps = EPS; fa[k].lo = lo_ + t * g.hc_lr; fa[k].rs = rs_ + t * HC;
                 fa[k].inject_out = inj_ + t * HC; fa[k].mixed = mixed_ + t * N;
+                read_hc_q8(0, fa[k]);
                 if (qfuse_hc) fa[k].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             if (!fused_gr_read_multi(fa, nt, xn_, cs)) q8_attn = false;
@@ -2074,6 +2101,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                read_hc_q8(1, fa[t]);
                 if (qfuse_hc) fa[t].q8_mixed = (native_experts_ ? hit_xq_ : xq_) + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
@@ -2212,10 +2240,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
+                read_hc_q8(2, fa[t]);
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
-        } else if (head_mix_multi_on) {
+        } else if (head_mix_multi_on || hc_q8_ != nullptr) {
             // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row): bitwise the same sums
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = 0; t < T; ++t) {
@@ -2224,6 +2253,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+                read_hc_q8(2, fa[t]);
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
