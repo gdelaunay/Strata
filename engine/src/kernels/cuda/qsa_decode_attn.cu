@@ -2,6 +2,7 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_pattn.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
@@ -3476,8 +3477,11 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         }
     }
 #endif
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    float* const part_m = scratch + (size_t) ((cap + CHUNK - 1) / CHUNK) * s.n_head * HD;   // launch_chunks_batch's layout
+    const bool r2 = qsa_dattn_rdna2_chunks(q, pools, ids, steps, cap, s, scratch, part_m, part_m + (size_t) ((cap + CHUNK - 1) / CHUNK) * s.n_head,
+                                           (int64_t) qsa_decode_attn_scratch_floats(cap, s), n_q, stream);
+    if (!r2) launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    launch_merge_batch(steps, cap, s, scratch, attn, n_q, r2 || qsa_dattn_variant() == 1 ? 1 : qsa_dattn_variant() == 0 ? 0 : attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));

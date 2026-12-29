@@ -54,5 +54,12 @@ bool qsa_pattn_rdna2_batch(const float* q, const QsaAttnPools& pools, const int3
 bool qsa_pattn_rdna2_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                     int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                                     int64_t n_q, void* stream);
+/// qsa_decode_attn_batch's kernels, for qsa_dattn_rdna2_bench: -1 the environment's, 0 the usual chunk pass and merge, 1 the usual chunk pass
+/// with attn_merge_v2_kernel, 2 STRATA_DATTN_RDNA2's on any card.
+int& qsa_dattn_variant();
+/// STRATA_DATTN_RDNA2=1 on a gfx103x card: the chunk pass of qsa_decode_attn_batch (the same partials, for attn_merge_v2_kernel);
+/// false: the usual chunk pass runs.
+bool qsa_dattn_rdna2_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                            const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t stride, int64_t n_q, void* stream);
 
 }  // namespace strata::kernels

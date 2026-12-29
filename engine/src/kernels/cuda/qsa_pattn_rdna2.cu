@@ -35,6 +35,8 @@
 
 namespace strata::kernels {
 
+int& qsa_dattn_variant() { static int v = -1; return v; }
+
 int pattn_rdna2_mode() {
     static const int m = [] {
         const char* v = std::getenv("STRATA_PATTN_RDNA2");
@@ -104,37 +106,30 @@ __device__ __forceinline__ float dot8(const float (&k)[8], const float4& a, cons
     return k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z + k[7] * b.w;
 }
 
+// The scores of one chunk, by one wave: weights go to sh [cell][head], pool rows (-1: absent) to row (this lane's cells lane and
+// lane + 32); lane h < G returns head h's m and l.
 // Lane L keeps query head i ^ ((L >> 1) & 7) in slot i, and adds cell c (lanes 0-15) or c + 32 (lanes 16-31) to what the
 // lane across sends for it: at every offset 16, 8, 4, 2, 1 a slot adds its partner's partial of the same head and cell,
 // warp_sum's operands level by level.
-__global__ void __launch_bounds__(32) r2_score_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                      const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
-                                                      int n_kv_heads, int page_size, float scale,
-                                                      float* __restrict__ blocks, int n_chunks, int cap) {
-    const int chunk = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z, lane = threadIdx.x;
-    const int c0 = chunk * CHUNK;
-    const int n_here = min(CHUNK, step[(size_t) z * kStepCount + kStepWidth] - c0);
-    if (n_here <= 0) return;   // the value kernel stops at the width
-    __shared__ __align__(16) float sh[CHUNK * G];   // scores [head][cell], then weights [cell][head]
-    float* const blk = blocks + (((size_t) z * n_kv_heads + kvh) * n_chunks + chunk) * BLK;
-    int row[2];
+__device__ __forceinline__ void r2_scores(const float* q, const QsaAttnPools& p, const int32_t* ids, int n_here, int kvh, int n_kv_heads,
+                                          int page_size, float scale, float* sh, int (&row)[2], float& m_out, float& l_out) {
+    const int lane = threadIdx.x;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int t = lane + 32 * j;
         row[j] = -1;
         if (t < n_here) {
-            const int cell = ids[(size_t) z * cap + c0 + t];
+            const int cell = ids[t];
             const int page = p.page_table[cell / page_size];
             if (page >= 0) row[j] = (page * n_kv_heads + kvh) * page_size + cell % page_size;
         }
-        reinterpret_cast<int32_t*>(blk + kRows)[t] = row[j];
     }
     const int head0 = (lane >> 1) & 7;
     const bool hi = (lane & 16) != 0;
     float4 qa[G], qb[G];
 #pragma unroll
     for (int i = 0; i < G; ++i) {
-        const float4* q4 = reinterpret_cast<const float4*>(q + (((size_t) z * n_kv_heads + kvh) * G + (i ^ head0)) * HD + lane * 8);
+        const float4* q4 = reinterpret_cast<const float4*>(q + (size_t) (i ^ head0) * HD + lane * 8);
         qa[i] = q4[0];
         qb[i] = q4[1];
     }
@@ -174,7 +169,7 @@ __global__ void __launch_bounds__(32) r2_score_kernel(const float* __restrict__ 
         b[h] = row[1] >= 0 ? sh[h * CHUNK + lane + 32] : -FLT_MAX;
     }
     __syncthreads();
-    float m_out = 0.0f, l_out = 0.0f;
+    m_out = l_out = 0.0f;
 #pragma unroll
     for (int h = 0; h < G; ++h) {
         const float m = wave_max(fmaxf(a[h], b[h]));
@@ -186,10 +181,82 @@ __global__ void __launch_bounds__(32) r2_score_kernel(const float* __restrict__ 
         if (lane == h) { m_out = m; l_out = l; }
     }
     __syncthreads();
+}
+
+__global__ void __launch_bounds__(32) r2_score_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                      const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+                                                      int n_kv_heads, int page_size, float scale,
+                                                      float* __restrict__ blocks, int n_chunks, int cap) {
+    const int chunk = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z, lane = threadIdx.x;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, step[(size_t) z * kStepCount + kStepWidth] - c0);
+    if (n_here <= 0) return;   // the value kernel stops at the width
+    __shared__ __align__(16) float sh[CHUNK * G];   // scores [head][cell], then weights [cell][head]
+    float* const blk = blocks + (((size_t) z * n_kv_heads + kvh) * n_chunks + chunk) * BLK;
+    int row[2];
+    float m_out, l_out;
+    r2_scores(q + ((size_t) z * n_kv_heads + kvh) * G * HD, p, ids + (size_t) z * cap + c0, n_here, kvh, n_kv_heads, page_size, scale, sh, row,
+              m_out, l_out);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) reinterpret_cast<int32_t*>(blk + kRows)[lane + 32 * j] = row[j];
     if (lane < G) { blk[kM + lane] = m_out; blk[kL + lane] = l_out; }
 #pragma unroll
     for (int j = 0; j < G * CHUNK / 128; ++j)
         reinterpret_cast<float4*>(blk)[lane + 32 * j] = reinterpret_cast<const float4*>(sh)[lane + 32 * j];
+}
+
+// STRATA_DATTN_RDNA2: a whole chunk of the decode's attention in one wave, eight dimensions a thread: the scores above, then the
+// cells' values folded in ascending order into the chunk's partial sums.  The same partials as attn_chunk_kernel_pre75, where 256
+// threads read the values a byte at a time, four cells in flight.
+__global__ void __launch_bounds__(32) r2_chunk_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                                                      float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                                                      int n_chunks, int cap, long long stride) {
+    const int chunk = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z, lane = threadIdx.x;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, step[(size_t) z * kStepCount + kStepWidth] - c0);
+    if (n_here <= 0) return;   // attn_merge_v2_kernel stops at the width
+    __shared__ __align__(16) float sh[CHUNK * G];
+    const size_t slot = (size_t) kvh * n_chunks + chunk, at = (size_t) z * (size_t) stride;
+    int row[2];
+    float m_out, l_out;
+    r2_scores(q + ((size_t) z * n_kv_heads + kvh) * G * HD, p, ids + (size_t) z * cap + c0, n_here, kvh, n_kv_heads, page_size, scale, sh, row,
+              m_out, l_out);
+    if (lane < G) { part_m[at + slot * G + lane] = m_out; part_l[at + slot * G + lane] = l_out; }
+    float acc[G][8];
+#pragma unroll
+    for (int h = 0; h < G; ++h)
+#pragma unroll
+        for (int d = 0; d < 8; ++d) acc[h][d] = 0.0f;
+    constexpr int NV = 8;   // cells with their V in flight
+    for (int c = 0; c < n_here; c += NV) {
+        Codes8 k[NV];
+        int r[NV];
+#pragma unroll
+        for (int j = 0; j < NV; ++j) {
+            r[j] = lane_value(c < 32 ? row[0] : row[1], (c + j) & 31);
+            k[j] = load_codes8(p.v_q, p.v_scale, r[j], lane);
+        }
+#pragma unroll
+        for (int j = 0; j < NV; ++j) {
+            if (r[j] < 0) continue;   // past the width, or absent
+            float v[8];
+            dequant8(k[j], v);
+            const float4* const w4 = reinterpret_cast<const float4*>(sh) + (c + j) * (G / 4);
+            const float4 wa = w4[0], wb = w4[1];
+            const float w[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+#pragma unroll
+                for (int d = 0; d < 8; ++d) acc[h][d] = fmaf(w[h], v[d], acc[h][d]);
+        }
+    }
+    float4* const out = reinterpret_cast<float4*>(part_acc + at + slot * G * HD);
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        out[h * (HD / 4) + 2 * lane] = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+        out[h * (HD / 4) + 2 * lane + 1] = make_float4(acc[h][4], acc[h][5], acc[h][6], acc[h][7]);
+    }
 }
 
 __global__ void __launch_bounds__(HD / 4) r2_value_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
@@ -349,6 +416,24 @@ bool qsa_pattn_rdna2_batch_any_arch(const float* q, const QsaAttnPools& pools, c
     return true;
 }
 
+bool qsa_dattn_rdna2_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                            const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t stride, int64_t n_q, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_DATTN_RDNA2"); return v != nullptr && std::atoi(v) != 0; }();
+    const int variant = qsa_dattn_variant();
+    if (!(variant < 0 ? on : variant == 2) || G != 8 || HD != 256 || qsa_pools_fp8(pools) || !pools.k_q || !pools.v_q || pools.k_q4 || pools.v_q4 || !pools.k_scale ||
+        !pools.v_scale || n_q > 65535)
+        return false;
+    const Card* card = current_card();
+    if (card == nullptr || !(card->rdna2 || variant == 2)) return false;
+    const int64_t n_chunks = (cap + CHUNK - 1) / CHUNK;
+    r2_chunk_kernel<<<dim3((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q), 32, 0, (cudaStream_t) stream>>>(
+        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, 1.0f / sqrtf((float) HD), part_acc, part_m, part_l, (int) n_chunks,
+        (int) cap, (long long) stride);
+    static bool said = false;
+    if (!said && variant < 0) { said = true; std::fprintf(stderr, "strata attn: STRATA_DATTN_RDNA2=1: decode and draft attention, one wave a chunk\n"); }
+    return true;
+}
+
 bool qsa_pattn_rdna2_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                            void* stream) {
@@ -362,6 +447,8 @@ bool qsa_pattn_rdna2_batch(const float*, const QsaAttnPools&, const int32_t*, co
                            float*, uint64_t, float*, int64_t, void*) { return false; }
 bool qsa_pattn_rdna2_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
                                     const QsaShapes&, float*, uint64_t, float*, int64_t, void*) { return false; }
+bool qsa_dattn_rdna2_chunks(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&, float*, float*,
+                            float*, int64_t, int64_t, void*) { return false; }
 #endif
 
 }  // namespace strata::kernels
