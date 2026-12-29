@@ -28,6 +28,11 @@ public:
     Gemm(const Gemm&) = delete;
     Gemm& operator=(const Gemm&) = delete;
 
+    /// A product of this many columns may leave its result in FP16 (HIP, the FP16 prompt path): row t then holds them from the
+    /// start of FP32 row t, at the FP32 row stride.  `kept_f16` is set when one did; the caller clears both.
+    int64_t keep_f16_cols = 0;
+    bool kept_f16 = false;
+
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
     bool init(void* stream, int64_t scratch_elems, std::string& err);
     /// The same with caller-owned device buffers (the prompt path borrowing expert-cache slots).

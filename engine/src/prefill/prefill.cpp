@@ -6837,7 +6837,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
+                // STRATA_PF_KEEP_F16: only gr_mix_r reads the up projection, and it can read FP16
+                m.gemm.kept_f16 = false;
+                m.gemm.keep_f16_cols = !upmixed && !gr_unfused() && !use_r16 && !m.mixed_bf_lo && !m.lo16_lo && pf_keep_f16_takes(T) ? D : 0;
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                const bool gated_f16 = m.gemm.kept_f16;
+                m.gemm.keep_f16_cols = 0;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -6879,6 +6884,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
+                } else if (gated_f16) {
+                    gr_mix_r_f16(m.R, m.grs, (const float*) wn->data, reinterpret_cast<const uint16_t*>(m.gated), 2 * D, mixed_out,
+                                 m.mixed_bf, T, m.cs, m.mixed_h);
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else if (use_r16 && !m.mixed_bf_lo) {
@@ -6977,13 +6985,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 wg->native_type, wg->native_data, m.qkv, T, C, ZV, N);
                     }
 #endif
+                    // STRATA_PF_KEEP_F16: only the conv reads qkv and only the output norm reads z
+                    bool qkv_f16 = false, z_f16 = false;
                     if (!qkvz_cat_done) {
+#ifdef STRATA_WITH_LOOP
+                        const bool keep = !loop_on && !kva_state_only && !qkv_is_bf16 && !z_is_bf16 && !pf_pad() && pf_keep_f16_takes(T);
+#else
+                        const bool keep = !kva_state_only && !qkv_is_bf16 && !z_is_bf16 && !pf_pad() && pf_keep_f16_takes(T);
+#endif
+                        m.gemm.kept_f16 = false;
+                        m.gemm.keep_f16_cols = keep ? C : 0;
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        qkv_f16 = m.gemm.kept_f16;
+                        m.gemm.kept_f16 = false;
+                        m.gemm.keep_f16_cols = 0;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
+                        m.gemm.keep_f16_cols = qkv_f16 ? ZV : 0;
                         if (!z_is_bf16 && (!kva_state_only || kva_gdn_norm) &&
                             !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        z_f16 = m.gemm.kept_f16;
+                        m.gemm.keep_f16_cols = 0;
                     }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
@@ -7024,7 +7047,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
-                    if (!kva_state_only)
+                    if (!kva_state_only && !qkv_f16)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
                                                               qkvz_cat_done ? (m.qkv + C) : m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
@@ -7034,9 +7057,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv,m.qkv,(const float*)wc->data,m.hbuf,state,m.gate,m.beta,
                             m.z,(const float*)wnm->data,EPS,EPS,m.y,m.y_h,T,m.cs,ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (qkv_f16) gdn_conv_f16(conv, reinterpret_cast<const uint16_t*>(m.qkv), 2 * C, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    else if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
+                    } else if (z_f16) {
+                        gdn_recurrence_z16(state, m.hbuf, m.gate, m.beta, reinterpret_cast<const uint16_t*>(m.z), 2 * ZV,
+                                           (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs, ld_y);
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
                     else

@@ -157,7 +157,16 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// without the output normalization; false: not launched.  `_any_arch` skips the switch and the card test (gdn_rec_rdna2_bench).
 bool gdn_recurrence_rdna2(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream);
 bool gdn_recurrence_rdna2_any_arch(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                                   void* stream);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
+                                   void* stream);
+/// STRATA_PF_KEEP_F16=1: the readers of FP16 products that were not widened to FP32 (Gemm::keep_f16_cols), the same bits as
+/// gr_mix_r, gdn_conv and gdn_recurrence on the widened rows.  `ld*`: the row stride in halves.  _takes: the switch, and a chunk
+/// long enough for them.
+bool pf_keep_f16_takes(int64_t T);
+void gr_mix_r_f16(const float* R, const float* rs, const float* w_norm, const uint16_t* gated, int64_t ldg, float* mixed,
+                  uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h);
+void gdn_conv_f16(float* history, const uint16_t* qkv, int64_t ldq, const float* conv_w, float* h, int64_t T, float eps, void* stream);
+void gdn_recurrence_z16(float* state, const float* h, const float* gate, const float* beta, const uint16_t* z, int64_t ldz,
+                        const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
 /// The kernels behind gdn_recurrence, for the parity test: 0 = the column-split kernels + the norm kernel (or the
 /// one-block-per-head kernel under STRATA_GDN_REC_HEADS), 1 = four lanes per column (no barrier per token) + the grid-stride norm, 2 = the
 /// one-block-per-head kernel (its fused norm rounds differently).  0 and 1 give the same bits.  On HIP, 0 and 1 run the opt-in

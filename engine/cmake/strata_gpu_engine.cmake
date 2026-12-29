@@ -1169,6 +1169,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(gdn_rec_rdna2_bench src/prefill/gdn_rec_rdna2_bench.cpp)
   target_include_directories(gdn_rec_rdna2_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_rec_rdna2_bench PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(prefill_keep_f16_bench src/prefill/prefill_keep_f16_bench.cpp)
+  target_include_directories(prefill_keep_f16_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(prefill_keep_f16_bench PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.

@@ -259,6 +259,43 @@ gr_mix_r4_kernel(const float* __restrict__ R, const float* __restrict__ rs, cons
     }
 }
 
+// STRATA_PF_KEEP_F16: gr_mix_r_kernel on the up projection's own FP16 output (row t at g + t * ldg), four values a thread.
+// The same expression per value on the same operands (the FP32 image it read was the exact widening): the same bits.
+__global__ void __launch_bounds__(256)
+gr_mix_r_f16_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+                    const uint16_t* __restrict__ g, int64_t ldg, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                    int64_t T, uint16_t* __restrict__ mixed_h) {
+    constexpr int kBlocks = N / 4 / 256;   // blocks a token
+    static_assert(N % 1024 == 0, "whole blocks of 256 threads x 4 values");
+    const int64_t t = blockIdx.x / kBlocks;
+    const int d4 = (int) (blockIdx.x % kBlocks) * 256 + threadIdx.x;
+    float4 rv[HC], wv[HC];
+    uint2 gv[HC];
+    float rsc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        rsc[c] = rs[t * HC + c];
+        rv[c] = reinterpret_cast<const float4*>(R + t * D + c * N)[d4];
+        wv[c] = reinterpret_cast<const float4*>(w + c * N)[d4];
+        gv[c] = reinterpret_cast<const uint2*>(g + t * ldg + c * N)[d4];
+    }
+    const auto half = [](uint32_t v) { return __half2float(__ushort_as_half((uint16_t) v)); };
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        s0 = fmaf(rv[c].x * rsc[c] * wv[c].x, sigm(half(gv[c].x)), s0);
+        s1 = fmaf(rv[c].y * rsc[c] * wv[c].y, sigm(half(gv[c].x >> 16)), s1);
+        s2 = fmaf(rv[c].z * rsc[c] * wv[c].z, sigm(half(gv[c].y)), s2);
+        s3 = fmaf(rv[c].w * rsc[c] * wv[c].w, sigm(half(gv[c].y >> 16)), s3);
+    }
+    s0 /= (float) HC; s1 /= (float) HC; s2 /= (float) HC; s3 /= (float) HC;
+    const auto pair = [](uint16_t a, uint16_t b) { return (uint32_t) a | (uint32_t) b << 16; };
+    const size_t at = (size_t) t * (N / 4) + d4;
+    if (mixed) reinterpret_cast<float4*>(mixed)[at] = make_float4(s0, s1, s2, s3);
+    if (mixed16) reinterpret_cast<uint2*>(mixed16)[at] = make_uint2(pair(act16(s0), act16(s1)), pair(act16(s2), act16(s3)));
+    if (mixed_h) reinterpret_cast<uint2*>(mixed_h)[at] = make_uint2(pair(hf(s0), hf(s1)), pair(hf(s2), hf(s3)));
+}
+
 // 0-ULP bit-exact 1-CTA-per-token gr_write_norm_rs (+ optional fused moe_combine4):
 // Reads bo ONCE (or fuses Dm[slot] + shared*sigm(sg) in exact k=0..KU-1 order), loops c=0..HC-1,
 // and uses xs[N] LDS to preserve the exact #6776 scalar sum-of-squares order (d = tid + 256*k) -> 0 ULP!
@@ -3822,6 +3859,22 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);   // (the FP32 normalized value is not stored: nothing reads it)
 }
+// STRATA_PF_KEEP_F16: the same with z as the projection's own FP16 output (row t at z + t * ldz)
+__global__ void __launch_bounds__(S) gdn_out_norm_z16_kernel(const uint16_t* __restrict__ z, int64_t ldz,
+                                                             const float* __restrict__ gamma, float eps, const float* __restrict__ y,
+                                                             uint16_t* __restrict__ y16, int64_t ld16) {
+    __shared__ float wsum[4];
+    const int64_t t = blockIdx.x;
+    const int head = blockIdx.y, col = threadIdx.x;
+    const float oc = y[(size_t) t * HV * S + (size_t) head * S + col];
+    const float zv = __half2float(__ushort_as_half(z[(size_t) t * ldz + (size_t) head * S + col]));
+    float sp = warp_sum(oc * oc);
+    if ((col & 31) == 0) wsum[col >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(zv);
+    y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);
+}
 #if !defined(__HIPCC__)
 // 1 warp per (token, head) row, 4 warps (4 consecutive heads) per 128-thread block: zero __syncthreads(), zero SMEM,
 // 4x fewer blocks, 4x ILP, identical 32-lane warp_sum quarters + left-to-right sum order (bitwise parity with gdn_out_norm_kernel).
@@ -6054,6 +6107,94 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     }
     gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
+}
+// STRATA_PF_KEEP_F16: gdn_conv_tiled_kernel and gdn_l2_kernel in one pass over the projection's own FP16 output (row t at
+// qkv + t * ldq), 16 tokens a block: the 19 inputs of a channel load together instead of one after the other, and the q / k
+// norm runs on the values in registers.  The same expressions on the same operands: the same bits.
+constexpr int CONV16_TILE = 16;
+__global__ void __launch_bounds__(128) gdn_conv_l2_f16_kernel(const float* __restrict__ hist, const uint16_t* __restrict__ qkv,
+                                                              int64_t ldq, const float* __restrict__ w, float* __restrict__ h,
+                                                              int64_t T, float eps) {
+    __shared__ float part[CONV16_TILE][4];
+    const int c = blockIdx.x * 128 + threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.y * CONV16_TILE;
+    float v[CONV16_TILE + 3], s[CONV16_TILE];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) v[i] = t0 > 0 ? __half2float(__ushort_as_half(qkv[(t0 - 3 + i) * ldq + c])) : hist[c * 3 + i];
+#pragma unroll
+    for (int i = 0; i < CONV16_TILE; ++i) v[i + 3] = __half2float(__ushort_as_half(qkv[min(t0 + i, T - 1) * ldq + c]));
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+#pragma unroll
+    for (int i = 0; i < CONV16_TILE; ++i) {
+        const float v0 = v[i], v1 = v[i + 1], v2 = v[i + 2], x = v[i + 3];
+        const float a = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        s[i] = a / (1.0f + __expf(-a));
+    }
+    if (blockIdx.x < 2 * HK) {
+#pragma unroll
+        for (int i = 0; i < CONV16_TILE; ++i) {
+#if defined(__HIPCC__)   // gdn_l2_kernel's warp_sum(v * v) as each compiler builds it (see gdn_conv_l2_kernel)
+            float sq = __fmaf_rn(s[i], s[i], __shfl_xor_sync(0xffffffffu, __fmul_rn(s[i], s[i]), 16));
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, o));
+#else
+            const float sq = warp_sum(s[i] * s[i]);
+#endif
+            if ((threadIdx.x & 31) == 0) part[i][threadIdx.x >> 5] = sq;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < CONV16_TILE; ++i) {
+            const float ss = part[i][0] + part[i][1] + part[i][2] + part[i][3];
+            s[i] = s[i] * rsqrtf(ss + eps);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < CONV16_TILE; ++i)
+        if (t0 + i < T) h[(t0 + i) * C + c] = s[i];
+}
+__global__ void gdn_conv_hist_f16_kernel(float* __restrict__ hist, const uint16_t* __restrict__ qkv, int64_t ldq, int64_t T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) hist[c * 3 + k] = __half2float(__ushort_as_half(qkv[(T - 3 + k) * ldq + c]));   // T > CONV_TILE
+}
+bool pf_keep_f16() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_KEEP_F16");
+        if (v == nullptr || std::atoi(v) == 0) return false;
+        // the readers below replace the default conv, recurrence and output norm: another choice of those keeps the widened path
+        for (const char* k : {"STRATA_GDN_HEAD", "STRATA_GDN_REC_HEADS", "STRATA_GDN_CHUNKED", "STRATA_GDN_CONVL2", "STRATA_GDN_FUSE",
+                              "STRATA_GDN_FUSE_QK", "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_TC"}) {
+            const char* o = std::getenv(k);
+            if (o != nullptr && std::atoi(o) != 0) {
+                std::fprintf(stderr, "strata prefill: STRATA_PF_KEEP_F16=1 is not used with %s=%s\n", k, o);
+                return false;
+            }
+        }
+        std::fprintf(stderr, "strata prefill: STRATA_PF_KEEP_F16=1: the hyper-connection up, qkv and z projections stay in FP16\n");
+        return true;
+    }();
+    return on;
+}
+bool pf_keep_f16_takes(int64_t T) { return pf_keep_f16() && T > CONV_TILE; }
+void gdn_conv_f16(float* history, const uint16_t* qkv, int64_t ldq, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
+    gdn_conv_l2_f16_kernel<<<dim3(C / 128, (unsigned) ((T + CONV16_TILE - 1) / CONV16_TILE)), 128, 0, (cudaStream_t) stream>>>(
+        history, qkv, ldq, conv_w, h, T, eps);
+    gdn_conv_hist_f16_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, ldq, T);
+    check("gdn_conv_f16");
+}
+void gr_mix_r_f16(const float* R, const float* rs, const float* w_norm, const uint16_t* gated, int64_t ldg, float* mixed,
+                  uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
+    gr_mix_r_f16_kernel<<<(unsigned) (T * (N / 1024)), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, ldg, mixed, mixed16, T, mixed_h);
+    check("gr_mix_r_f16");
+}
+void gdn_recurrence_z16(float* state, const float* h, const float* gate, const float* beta, const uint16_t* z, int64_t ldz,
+                        const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
+    if (!gdn_recurrence_rdna2(state, h, gate, beta, y, T, stream))
+        gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+    gdn_out_norm_z16_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, ldz, gamma, eps, y, y16,
+                                                                                     ld16 > 0 ? ld16 : (int64_t) HV * S);
+    check("gdn_recurrence_z16");
 }
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
     static const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
