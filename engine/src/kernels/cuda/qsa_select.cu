@@ -45,7 +45,7 @@
 #include "strata/core/dispatch_stats.hpp"
 
 namespace strata::kernels {
-#if !defined(__HIPCC__)
+#if STRATA_E12_BUILT
 bool qsa_block_scores_e12_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
                                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 bool qsa_block_scores_e12_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -5565,7 +5565,7 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
 #if STRATA_SELECT_LONG_BUILT
-#if !defined(__HIPCC__)
+#if STRATA_E12_BUILT   // (on HIP the only caller: under STRATA_SELECT_LONG's threshold the stock scores are read)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R &&
         active_blocks <= 0 && nq <= kScoreMaxGroups && e12_decode::e12_decode_enabled() &&
         qsa_block_scores_e12_single(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream))
@@ -10957,10 +10957,14 @@ bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled,
 }
 
 // ==== STRATA_E12_DECODE v4 (0-ULP split-plane INT8/FP16 decode QSA 2-kernel pipeline) ====
-#if !defined(__HIPCC__)
+#if STRATA_E12_BUILT
 namespace {
 
+#if defined(__HIPCC__)
+constexpr int kE12MaxGroupTok = 5;   // a --spec 4 window in one read of the shadow (its histograms fill 40 of 64 KiB)
+#else
 constexpr int kE12MaxGroupTok = 4;
+#endif
 
 struct E12DecodeGroups {
     const float* pooled[kScoreMaxGroups] = {};
@@ -10975,6 +10979,7 @@ struct E12DecodeGroups {
 };
 static_assert(sizeof(E12DecodeGroups) <= 3072, "E12DecodeGroups fits sm_86 4KB kernel param limit");
 
+#if !defined(__HIPCC__)
 template <int E12_MODE, int MAX_NT>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_pass1_hist_kernel(
     E12DecodeGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
@@ -11216,6 +11221,223 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_pass1_hist_kernel
     }
 }
 
+#endif  // !__HIPCC__
+
+// Pass 1 in integers, one block per thread (the HIP engine's; STRATA_E12_DOT=1 takes it on CUDA).  The kernel above gives a
+// block to a warp: one 128-byte line in flight per warp, and 5 shuffles per head and query.  On RDNA2 a decode call then
+// waits on latency (64 GB/s effective on an RX 6600, of 224).  Here the query is INT8 too, so a thread scores a whole block
+// with V_DOT4_I32_I8: a warp has 4 KiB in flight, no shuffle, and the dot product is exact in int32 (< 2^21).
+//   k = sk*k8 + ek, q = sq*q8 + eq   =>   |k.q - sk*sq*(k8.q8)| <= |ek|*|q| + |sk*k8|*|eq|
+// The first term is the shadow's r_eff bound (it covers the FP32 score's own rounding too), the second is added here.
+__device__ __forceinline__ int e12_dot4(uint32_t a, uint32_t b, int acc) {
+#if defined(__HIPCC__)
+    return __builtin_amdgcn_sdot4((int) a, (int) b, acc, false);
+#else
+    for (int i = 0; i < 32; i += 8) acc += (int) (int8_t) (a >> i) * (int) (int8_t) (b >> i);
+    return acc;
+#endif
+}
+
+// The stock FP32 score of one block, by one warp (block_scores_multi_body's arithmetic); valid on lane 0.
+__device__ __forceinline__ float e12_fp32_score(const float4 k4, const float* q) {
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    return score;
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_pass1_dot_kernel(
+    E12DecodeGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+    int64_t max_blocks, int64_t min_blocks, float* __restrict__ out,
+    uint32_t* __restrict__ bounds_bf16, int32_t* __restrict__ q_mode,
+    e12_decode::E12QueryHist* __restrict__ qhist) {
+    constexpr int NT = kE12MaxGroupTok, W = IDX_DIM / 4;     // W: a row or a query head in 32-bit words
+    __shared__ __align__(16) float qs[NT * IDX_HEADS * IDX_DIM];
+    __shared__ __align__(16) uint32_t qq[NT * IDX_HEADS * W];
+    __shared__ float s_qscale[NT * IDX_HEADS], s_qn[NT * IDX_HEADS], s_qe[NT * IDX_HEADS];
+    __shared__ int64_t s_nkv[NT], s_nbid[NT];
+    __shared__ int s_exact[NT], s_qbad[NT];
+    __shared__ int32_t s_hist_lo[NT][e12_decode::kHistBins];
+    __shared__ int32_t s_hist_hi[NT][e12_decode::kHistBins];
+
+    const int g = (int) blockIdx.y;
+    const int first = groups.first[g];
+    const int ntok = groups.ntok[g];
+    const float* pooled = groups.pooled[g];
+    const float* dead = groups.dead[g];
+    const int8_t* q8 = groups.pooled_q8[g];
+    const uint32_t* meta = groups.pooled_q8_meta[g];
+    const int64_t sh_rows = (int64_t) groups.sh_rows[g];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    if (tid < ntok) {
+        const int32_t* stp = steps + (int64_t) (first + tid) * kStepCount;
+        const int64_t nkv = stp[kStepNKv], nbid = stp[kStepNBid], width = stp[kStepWidth];
+        s_nkv[tid] = nkv;
+        s_nbid[tid] = nbid;
+        const bool ex = q8 == nullptr || meta == nullptr || nkv <= 0 || width <= 0 || nkv <= width || nbid < 0 ||
+                        nbid >= max_blocks || nbid >= sh_rows || (groups.is_host[g] == 0 && nbid < min_blocks);
+        s_exact[tid] = ex ? 1 : 0;
+        s_qbad[tid] = 0;
+        if (blockIdx.x == 0) q_mode[first + tid] = ex ? e12_decode::kModeExactDone : e12_decode::kModeTwoPass;
+    }
+    const float* q_base = q_idx + (size_t) first * IDX_HEADS * IDX_DIM;
+    for (int i = tid; i < ntok * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_base[i];
+    for (int i = tid; i < ntok * e12_decode::kHistBins; i += blockDim.x) {
+        s_hist_lo[0][i] = 0;
+        s_hist_hi[0][i] = 0;
+    }
+    __syncthreads();
+
+    int64_t top = -1, top2 = 0;                       // the largest n_bid; the same over the two-pass queries
+    bool any_exact = false;
+    for (int qi = 0; qi < ntok; ++qi) {
+        if (s_nbid[qi] > top) top = s_nbid[qi];
+        if (s_exact[qi]) any_exact = true;
+        else if (s_nbid[qi] > top2) top2 = s_nbid[qi];
+    }
+    if (top2 > 0) {
+        // a warp per query head: its scale, its INT8 image, upper bounds of its norm and of its rounding error's norm
+        for (int idx = warp; idx < ntok * IDX_HEADS; idx += SCORE_WARPS) {
+            const int qi = idx / IDX_HEADS;
+            if (s_exact[qi]) continue;
+            const float4 v = *reinterpret_cast<const float4*>(qs + (size_t) idx * IDX_DIM + lane * 4);
+            const float x[4] = {v.x, v.y, v.z, v.w};
+            float m = 0.0f, n2 = 0.0f, e2 = 0.0f;
+            bool fin = true;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                fin = fin && e12_decode::is_finite_f32(x[i]);
+                m = fmaxf(m, fabsf(x[i]));
+                n2 = e12_decode::fma_ru(x[i], x[i], n2);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float sc = m > 1e-30f ? m / 127.0f : 0.0f, inv = m > 1e-30f ? 127.0f / m : 0.0f;
+            uint32_t pk = 0u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float r = fminf(127.0f, fmaxf(-127.0f, rintf(x[i] * inv)));
+                pk |= ((uint32_t) (int) r & 0xffu) << (8 * i);
+                const float e = fmaf(-sc, r, x[i]);
+                e2 = e12_decode::fma_ru(e, e, e2);
+            }
+            qq[idx * W + lane] = pk;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                n2 = e12_decode::fadd_ru(n2, __shfl_xor_sync(0xffffffffu, n2, o));
+                e2 = e12_decode::fadd_ru(e2, __shfl_xor_sync(0xffffffffu, e2, o));
+            }
+            const unsigned bad = __ballot_sync(0xffffffffu, !fin);
+            if (lane == 0) {
+                const float qn = e12_decode::fsqrt_ru(n2);
+                s_qscale[idx] = sc;
+                s_qn[idx] = qn;
+                s_qe[idx] = e12_decode::fmul_ru(e12_decode::fsqrt_ru(e2), 1.00001f);   // e itself was rounded once
+                if (bad != 0u || !e12_decode::is_finite_f32(qn) || !(qn <= e12_decode::kMaxSafeQNormFp16)) atomicExch(&s_qbad[qi], 1);
+            }
+        }
+        __syncthreads();
+        if (blockIdx.x == 0 && tid < ntok && !s_exact[tid] && s_qbad[tid] != 0) atomicExch(&qhist[first + tid].fail, 1);
+
+        const int64_t stride = (int64_t) gridDim.x * SCORE_WARPS * 32;
+        for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS * 32 + tid; b < top2; b += stride) {
+            uint32_t k[W];
+            const uint4* row = reinterpret_cast<const uint4*>(q8 + (size_t) b * IDX_DIM);
+#pragma unroll
+            for (int i = 0; i < W / 4; ++i) {
+                const uint4 r = row[i];
+                k[4 * i] = r.x; k[4 * i + 1] = r.y; k[4 * i + 2] = r.z; k[4 * i + 3] = r.w;
+            }
+            const uint32_t mt = meta[b];
+            int kk = 0;
+#pragma unroll
+            for (int i = 0; i < W; ++i) kk = e12_dot4(k[i], k[i], kk);
+            const float k_scale = e12_decode::unpack_f16(e12_decode::meta_scale_f16(mt));
+            const uint16_t reff_bf16 = e12_decode::meta_reff_bf16(mt);
+            const float r_eff = e12_decode::unpack_bf16(reff_bf16);
+            const float k_norm = e12_decode::fmul_ru(k_scale, e12_decode::fsqrt_ru((float) kk));
+            for (int qi = 0; qi < ntok; ++qi) {
+                if (s_exact[qi] || b >= s_nbid[qi]) continue;
+                float dots[IDX_HEADS], err[IDX_HEADS];
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const int idx = qi * IDX_HEADS + h;
+                    const uint4* qw = reinterpret_cast<const uint4*>(qq + idx * W);
+                    int d = 0;
+#pragma unroll
+                    for (int i = 0; i < W / 4; ++i) {
+                        const uint4 r = qw[i];
+                        d = e12_dot4(k[4 * i], r.x, d);
+                        d = e12_dot4(k[4 * i + 1], r.y, d);
+                        d = e12_dot4(k[4 * i + 2], r.z, d);
+                        d = e12_dot4(k[4 * i + 3], r.w, d);
+                    }
+                    dots[h] = (float) d * (k_scale * s_qscale[idx]);
+                    err[h] = e12_decode::fma_ru(k_norm, s_qe[idx], e12_decode::fmul_ru(r_eff, s_qn[idx]));
+                }
+                float score = 0.0f;
+                uint32_t bd = e12_decode::kBoundsFailClosed;
+                const bool ok = e12_decode::compute_relu_bounds(dots, err, 1.0f, reff_bf16, 1.0f, true, s_qbad[qi] == 0, score, bd);
+                out[(size_t) (first + qi) * max_blocks + b] = score;
+                bounds_bf16[(size_t) (first + qi) * max_blocks + b] = bd;
+                if (ok) {
+                    atomicAdd(&s_hist_lo[qi][e12_decode::hist_bin_of(e12_decode::unpack_bf16(e12_decode::bounds_lo_bf16(bd)))], R);
+                    atomicAdd(&s_hist_hi[qi][e12_decode::hist_bin_of(e12_decode::unpack_bf16(e12_decode::bounds_hi_bf16(bd)))], R);
+                } else {
+                    atomicExch(&qhist[first + qi].fail, 1);
+                }
+            }
+        }
+        // the open block of each two-pass query, exact: a warp of the first CTA each
+        if (blockIdx.x == 0 && warp < ntok && !s_exact[warp]) {
+            const int qi = warp;
+            const int64_t nb = s_nbid[qi];
+            float score = e12_fp32_score(*reinterpret_cast<const float4*>(dead + lane * 4), qs + (size_t) qi * IDX_HEADS * IDX_DIM + lane * 4);
+            if (lane == 0) {
+                if (s_nkv[qi] % R != 0) score += 1e9f;
+                out[(size_t) (first + qi) * max_blocks + nb] = score;
+                const int w_tail = (int) (s_nkv[qi] - nb * R);
+                if (w_tail > 0) {
+                    if (e12_decode::is_finite_f32(score) && score >= 0.0f) {
+                        const int bin = e12_decode::hist_bin_of(score);
+                        atomicAdd(&s_hist_lo[qi][bin], w_tail);
+                        atomicAdd(&s_hist_hi[qi][bin], w_tail);
+                    } else {
+                        atomicExch(&qhist[first + qi].fail, 1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < ntok * e12_decode::kHistBins; i += blockDim.x) {
+            const int qi = i / e12_decode::kHistBins, b = i % e12_decode::kHistBins;
+            const int32_t vlo = s_hist_lo[0][i], vhi = s_hist_hi[0][i];
+            if (vlo != 0) atomicAdd(&qhist[first + qi].hist_lo[b], vlo);
+            if (vhi != 0) atomicAdd(&qhist[first + qi].hist_hi[b], vhi);
+        }
+    }
+    if (any_exact)   // a context below min_blocks, or no shadow: the stock scores
+        for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + warp; b <= top && b < max_blocks; b += (int64_t) gridDim.x * SCORE_WARPS)
+            for (int qi = 0; qi < ntok; ++qi) {
+                const int64_t nb = s_nbid[qi];
+                if (!s_exact[qi] || b > nb) continue;
+                const float4 k4 = b == nb ? *reinterpret_cast<const float4*>(dead + lane * 4)
+                                          : *reinterpret_cast<const float4*>(pooled + (size_t) b * IDX_DIM + lane * 4);
+                float score = e12_fp32_score(k4, qs + (size_t) qi * IDX_HEADS * IDX_DIM + lane * 4);
+                if (lane == 0) {
+                    if (b == nb && s_nkv[qi] % R != 0) score += 1e9f;
+                    out[(size_t) (first + qi) * max_blocks + b] = score;
+                }
+            }
+}
+
 // Parallel 256-thread descending prefix-sum over kHistBins (1024 = 256 * 4) bins.
 // Returns the largest bin b in [0, 1023] with sum_{j >= b} hist[j] >= width, or -1 if total < width.
 __device__ __forceinline__ int e12_scan_hist_desc(const int32_t* __restrict__ hist, int width,
@@ -11265,7 +11487,7 @@ __device__ __forceinline__ int e12_scan_hist_desc(const int32_t* __restrict__ hi
 __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_band_rescore_kernel(
     E12DecodeGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
     const uint32_t* __restrict__ bounds_bf16, const int32_t* __restrict__ q_mode,
-    const e12_decode::E12QueryHist* __restrict__ qhist, int64_t max_blocks, float* __restrict__ out) {
+    e12_decode::E12QueryHist* __restrict__ qhist, int64_t max_blocks, float* __restrict__ out, int self_clear) {
     __shared__ __align__(16) float qs[kE12MaxGroupTok * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nbid[kE12MaxGroupTok];
     __shared__ int s_width[kE12MaxGroupTok], s_skip[kE12MaxGroupTok], s_full[kE12MaxGroupTok];
@@ -11277,7 +11499,6 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_band_rescore_kern
     const int ntok = groups.ntok[g];
     const float* pooled = groups.pooled[g];
     const int tid = (int) threadIdx.x;
-
     if (tid < ntok) {
         const int32_t* stp = steps + (int64_t) (first + tid) * kStepCount;
         const int64_t nbid = stp[kStepNBid];
@@ -11300,7 +11521,19 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_band_rescore_kern
             if (s_nbid[qi] > top_nbid) top_nbid = s_nbid[qi];
         }
     }
-    if (!any_active || top_nbid <= 0) return;
+    // self_clear: the last CTA of the group to have read its histograms zeroes them for the next call.  No memset before
+    // each call (on HIP that is a dispatch of its own), and nothing that depends on the order captured graphs run in.
+    auto hist_read = [&]() {
+        if (self_clear == 0) return;
+        __syncthreads();
+        if (tid == 0) s_bin = atomicAdd(&qhist[first].pad[0], 1);
+        __syncthreads();
+        if (s_bin != (int) gridDim.x - 1) return;
+        int32_t* h = reinterpret_cast<int32_t*>(qhist + first);
+        const int words = ntok * (int) (sizeof(e12_decode::E12QueryHist) / sizeof(int32_t));
+        for (int i = tid; i < words; i += (int) blockDim.x) h[i] = 0;
+    };
+    if (!any_active || top_nbid <= 0) { hist_read(); return; }
 
     for (int qi = 0; qi < ntok; ++qi) {
         if (s_skip[qi] != 0 || s_full[qi] != 0) continue;
@@ -11323,6 +11556,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_band_rescore_kern
         }
         __syncthreads();
     }
+    hist_read();
 
     const float* q_base = q_idx + (size_t) first * IDX_HEADS * IDX_DIM;
     for (int i = tid; i < ntok * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_base[i];
@@ -11378,10 +11612,21 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) e12_decode_band_rescore_kern
     }
 }
 
+// The integer pass 1: always on HIP, STRATA_E12_DOT=1 on CUDA (to test it there).
+bool e12_dot_on() {
+#if defined(__HIPCC__)
+    return true;
+#else
+    static const bool on = e12_decode::parse_bool_env(std::getenv("STRATA_E12_DOT"));
+    return on;
+#endif
+}
+
 struct E12StreamScratch {
     void* stream = nullptr;
     void* ptr = nullptr;
     uint64_t bytes = 0;
+    e12_decode::E12QueryHist* hist = nullptr;   // the integer pass's, zero between calls (kScoreMaxGroups queries)
     std::vector<void*> retired;   // prior buffers kept alive until stream/graph-set release (prevents graph UAF)
 };
 struct E12ScratchPool {
@@ -11394,7 +11639,7 @@ E12ScratchPool& e12_scratch_pool() {
 }
 thread_local void* tls_e12_capture_key = nullptr;
 
-void* e12_get_scratch_for_launch(int64_t nq_total, int64_t max_blocks, cudaStream_t st) {
+void* e12_get_scratch_for_launch(int64_t nq_total, int64_t max_blocks, cudaStream_t st, e12_decode::E12QueryHist*& hist) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
@@ -11411,7 +11656,7 @@ void* e12_get_scratch_for_launch(int64_t nq_total, int64_t max_blocks, cudaStrea
         E12ScratchPool& pool = e12_scratch_pool();
         std::lock_guard<std::mutex> lk(pool.mu);
         for (const auto& entry : pool.dev[dev]) {
-            if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) return entry.ptr;
+            if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) { hist = entry.hist; return entry.ptr; }
         }
     }
     if (cap_err != cudaSuccess || capturing) {
@@ -11421,7 +11666,7 @@ void* e12_get_scratch_for_launch(int64_t nq_total, int64_t max_blocks, cudaStrea
     E12ScratchPool& pool = e12_scratch_pool();
     std::lock_guard<std::mutex> lk(pool.mu);
     for (const auto& entry : pool.dev[dev]) {
-        if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) return entry.ptr;
+        if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) { hist = entry.hist; return entry.ptr; }
     }
     return nullptr;
 }
@@ -11438,11 +11683,12 @@ bool launch_e12_decode_groups(const E12DecodeGroups& eg, int nq_total, const flo
         if (eg.ntok[g] > max_nt) max_nt = eg.ntok[g];
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    void* sc_ptr = e12_get_scratch_for_launch(nq_total, max_blocks, st);
+    e12_decode::E12QueryHist* hist = nullptr;
+    void* sc_ptr = e12_get_scratch_for_launch(nq_total, max_blocks, st, hist);
     if (sc_ptr == nullptr) return false;
     strata::dispatch::note("qsa_select_e12_decode");
     if (e12_mode == e12_decode::kE12ModeFp16) strata::dispatch::note("qsa_select_e12_decode_fp16");
-    const e12_decode::E12ScratchView sv = e12_decode::e12_scratch_view(sc_ptr, nq_total, max_blocks);
+    e12_decode::E12ScratchView sv = e12_decode::e12_scratch_view(sc_ptr, nq_total, max_blocks);
     const int64_t min_blocks = e12_decode::e12_decode_min_blocks();
     const int64_t need_ctas = (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS;
     const unsigned bx = (unsigned) (need_ctas > 256 ? 256 : (need_ctas < 1 ? 1 : need_ctas));
@@ -11450,12 +11696,24 @@ bool launch_e12_decode_groups(const E12DecodeGroups& eg, int nq_total, const flo
     const int rx_target = eg.ng == 1 ? 128 : (256 / eg.ng < 16 ? 16 : (256 / eg.ng > 128 ? 128 : 256 / eg.ng));
     const unsigned rx = (unsigned) (rescore_chunks < rx_target ? (rescore_chunks < 1 ? 1 : rescore_chunks) : rx_target);
 
+    const bool dot = e12_dot_on() && e12_mode == e12_decode::kE12ModeInt8;
+    if (dot) {
+        if (hist == nullptr || nq_total > kScoreMaxGroups) return false;
+        sv.qhist = hist;
+    } else
     // Zero per-query histograms + fail flags in one capturable L2 memset (8 KiB/query).
     if (cudaMemsetAsync(sv.qhist, 0, (size_t) nq_total * sizeof(e12_decode::E12QueryHist), st) != cudaSuccess) {
         std::fprintf(stderr, "qsa_block_scores_e12_decode: qhist memset failed\n");
         std::exit(1);
     }
-    if (e12_mode == e12_decode::kE12ModeFp16) {
+    if (dot) {
+        // two CTAs per compute unit: the group memory holds one at a time on each
+        const unsigned dx = (unsigned) std::min<int64_t>((max_blocks + SCORE_WARPS * 32 - 1) / (SCORE_WARPS * 32), 64);
+        e12_decode_pass1_dot_kernel<<<dim3(dx, (unsigned) eg.ng), SCORE_WARPS * 32, 0, st>>>(
+            eg, q_idx, steps, max_blocks, min_blocks, scores, sv.bounds_bf16, sv.q_mode, sv.qhist);
+    }
+#if !defined(__HIPCC__)
+    else if (e12_mode == e12_decode::kE12ModeFp16) {
         if (max_nt <= 2) {
             e12_decode_pass1_hist_kernel<e12_decode::kE12ModeFp16, 2><<<dim3(bx, (unsigned) eg.ng), SCORE_WARPS * 32, 0, st>>>(
                 eg, q_idx, steps, max_blocks, min_blocks, scores, sv.bounds_bf16, sv.q_mode, sv.qhist);
@@ -11472,8 +11730,9 @@ bool launch_e12_decode_groups(const E12DecodeGroups& eg, int nq_total, const flo
                 eg, q_idx, steps, max_blocks, min_blocks, scores, sv.bounds_bf16, sv.q_mode, sv.qhist);
         }
     }
+#endif
     e12_decode_band_rescore_kernel<<<dim3(rx, (unsigned) eg.ng), SCORE_WARPS * 32, 0, st>>>(
-        eg, q_idx, steps, sv.bounds_bf16, sv.q_mode, sv.qhist, max_blocks, scores);
+        eg, q_idx, steps, sv.bounds_bf16, sv.q_mode, sv.qhist, max_blocks, scores, dot ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_block_scores_e12_decode: %s\n", cudaGetErrorString(e));
@@ -11517,7 +11776,25 @@ bool qsa_e12_decode_prepare_scratch(int device, void* stream, int64_t nq_cap, in
                 break;
             }
         }
-        if (!updated) slots.push_back({stream, p, need, {}});
+        if (!updated) {
+            slots.emplace_back();
+            slots.back().stream = stream;
+            slots.back().ptr = p;
+            slots.back().bytes = need;
+        }
+        if (e12_dot_on())
+            for (auto& entry : slots) {
+                if (entry.stream != stream || entry.hist != nullptr) continue;
+                void* h = nullptr;
+                const size_t bytes = (size_t) kScoreMaxGroups * sizeof(e12_decode::E12QueryHist);
+                if (cudaMalloc(&h, bytes) == cudaSuccess && cudaMemset(h, 0, bytes) == cudaSuccess) {
+                    entry.hist = static_cast<e12_decode::E12QueryHist*>(h);
+                    entry.retired.push_back(h);   // (freed with the stream's scratch)
+                } else {   // the stock scores then (launch_e12_decode_groups refuses without it)
+                    (void) cudaGetLastError();
+                    if (h != nullptr) (void) cudaFree(h);
+                }
+            }
     } else {
         (void) cudaGetLastError();
     }
@@ -11661,7 +11938,7 @@ bool qsa_block_scores_e12_single(const float* pooled, const float* dead, const f
 bool qsa_e12_decode_prepare_scratch(int, void*, int64_t, int64_t) { return true; }
 void qsa_e12_decode_release_scratch(int, void*) {}
 void* qsa_e12_decode_set_capture_key(void*) { return nullptr; }
-#endif  // !__HIPCC__
+#endif  // STRATA_E12_BUILT
 
 // ==== B2: STRATA_SHARED_IDX_POOL=1 (Pooled CoW Paged idx_pooled Readers & Prefill Gather, 0-ULP) ====
 #if !defined(__HIPCC__)

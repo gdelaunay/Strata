@@ -41,7 +41,27 @@
 #include <cuda_fp16.h>
 #endif
 
-#if defined(__CUDACC__) && !defined(__HIPCC__)
+// The HIP engine builds the INT8 shadow too (gfx10.3 / gfx11: V_DOT4_I32_I8), for the long-context selector only.
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+#define STRATA_E12_HIP 1
+#else
+#define STRATA_E12_HIP 0
+#endif
+#if defined(__HIPCC__)
+#define STRATA_E12_BUILT STRATA_E12_HIP
+#else
+#define STRATA_E12_BUILT 1
+#endif
+// Directed rounding without the instructions: the nearest result one step out.  Wider by at most one step, so still a
+// bound.  STRATA_E12_NEAREST_STEP builds it on CUDA, to test it there.
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && defined(STRATA_E12_NEAREST_STEP))
+#define STRATA_E12_STEP 1
+#else
+#define STRATA_E12_STEP 0
+#endif
+
+#if (defined(__CUDACC__) && !defined(__HIPCC__)) || (defined(__HIPCC__) && STRATA_E12_HIP)
 #define STRATA_E12_HD __host__ __device__ __forceinline__
 #else
 #define STRATA_E12_HD inline
@@ -138,7 +158,10 @@ inline constexpr bool e12_decode_host_fp32_for_mode(int host_mode, bool is_batch
 }
 
 inline int e12_decode_mode() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+#if STRATA_E12_HIP
+    static const int m = parse_e12_mode_env(std::getenv("STRATA_E12_DECODE")) == kE12ModeInt8 ? kE12ModeInt8 : kE12ModeOff;
+    return m;
+#elif defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return kE12ModeOff;
 #else
     static const int m = [] {
@@ -192,6 +215,8 @@ inline int64_t e12_decode_min_blocks() {
 STRATA_E12_HD uint32_t float_to_bits(float x) {
 #if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __float_as_uint(x);
+#elif defined(__HIPCC__)
+    return __builtin_bit_cast(uint32_t, x);
 #else
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
@@ -202,6 +227,8 @@ STRATA_E12_HD uint32_t float_to_bits(float x) {
 STRATA_E12_HD float bits_to_float(uint32_t u) {
 #if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __uint_as_float(u);
+#elif defined(__HIPCC__)
+    return __builtin_bit_cast(float, u);
 #else
     float x = 0.0f;
     std::memcpy(&x, &u, sizeof(x));
@@ -407,7 +434,9 @@ STRATA_E12_HD float double_plus_err_to_float_rd(double sum, double err) {
 }
 
 STRATA_E12_HD float fadd_ru(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_up_f32(a + b);
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fadd_ru(a, b);
 #else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a + b;
@@ -421,7 +450,9 @@ STRATA_E12_HD float fadd_ru(float a, float b) {
 }
 
 STRATA_E12_HD float fadd_rd(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_down_f32(a + b);
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fadd_rd(a, b);
 #else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a + b;
@@ -435,7 +466,9 @@ STRATA_E12_HD float fadd_rd(float a, float b) {
 }
 
 STRATA_E12_HD float fsub_rd(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_down_f32(a - b);
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fsub_rd(a, b);
 #else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a - b;
@@ -449,7 +482,9 @@ STRATA_E12_HD float fsub_rd(float a, float b) {
 }
 
 STRATA_E12_HD float fmul_ru(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_up_f32(a * b);
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fmul_ru(a, b);
 #else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a * b;
@@ -459,7 +494,9 @@ STRATA_E12_HD float fmul_ru(float a, float b) {
 }
 
 STRATA_E12_HD float fma_ru(float a, float b, float c) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_up_f32(fmaf(a, b, c));
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fmaf_ru(a, b, c);
 #else
     if (!is_finite_f32(a) || !is_finite_f32(b) || !is_finite_f32(c)) return a * b + c;
@@ -474,7 +511,9 @@ STRATA_E12_HD float fma_ru(float a, float b, float c) {
 }
 
 STRATA_E12_HD float fsqrt_ru(float a) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+#if STRATA_E12_STEP
+    return next_up_f32(next_up_f32(sqrtf(a)));
+#elif defined(__CUDA_ARCH__) && !defined(__HIPCC__)
     return __fsqrt_ru(a);
 #else
     if (!is_finite_f32(a) || a <= 0.0f) return std::sqrt(a);
@@ -846,3 +885,4 @@ inline BlockClass classify_bounds_host(uint32_t bounds, float t_lo, float t_hi) 
 }  // namespace strata::kernels::e12_decode
 
 #undef STRATA_E12_HD
+#undef STRATA_E12_STEP
