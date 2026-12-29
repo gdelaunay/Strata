@@ -21010,6 +21010,16 @@ int main(int argc, char** argv) {
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
+            // STRATA_ADAPT_BLOCKS=1 (off by default): a round's copies go through the prompt path's pinned blocks, packed by its
+            // threads, on every card at once.  The default queues them one by one from pageable RAM, which HIP on Windows
+            // copies on this thread, card after card: 0.45 ms an expert on 2x RX 6600 (0.18 on the link), so a round outlasts
+            // the commit and the draft it runs beside and the next window waits.  The same swaps, landed before the same
+            // window.  It needs STRATA_PREFILL_BLOCK_STREAM.
+            static const bool adapt_blocks = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ADAPT_BLOCKS"); return v != nullptr && std::atoi(v) != 0; }();
+            std::vector<std::vector<strata::prefill::Prefill::RefillSlot>> by_card;   // per stage: this round's copies
+#if defined(STRATA_HAVE_Q4S)
+            if (adapt_blocks && !aov && !elay.sk && dma_mode == 0) by_card.resize(stages.size() + 1);
+#endif
             for (size_t si = 0; si < swaps.size(); ++si) {
                 const Swap& s = swaps[si];
                 if (aov && (si == 0 || swaps[si - 1].layer != s.layer)) {
@@ -21052,7 +21062,10 @@ int main(int argc, char** argv) {
                         if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
                         continue;
                     }
-                    if (slot < 0 || b == nullptr ||
+                    if (!by_card.empty() && slot >= 0 && b != nullptr) {
+                        const size_t bytes = (size_t) elay.blob_bytes(s.layer, s.in);
+                        by_card[(size_t) stn].push_back({b, dst_cache->device_slot(slot), bytes, bytes});
+                    } else if (slot < 0 || b == nullptr ||
                         adapt_copy_h2d(dst_cache->device_slot(slot), b,
                                        (size_t) elay.blob_bytes(s.layer, s.in),
                                        gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
@@ -21110,6 +21123,28 @@ int main(int argc, char** argv) {
                     agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
                 }
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) pair_at((int32_t) in)] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+            }
+            if (!by_card.empty()) {
+                std::vector<std::string> errs(by_card.size());
+                auto copy_card = [&](size_t k) {
+                    if (by_card[k].empty()) return;
+                    const strata::core::OnDevice on(k > 0 ? stages[k - 1]->dev : -1);
+                    const cudaStream_t st = k > 0 ? stages[k - 1]->adapt_stream : adapt_stream;
+                    std::string& e = errs[k];
+                    if ((k > 0 ? stages[k - 1]->sp : sp).copy_blocks(by_card[k], st, e) || !e.empty()) return;
+                    for (const auto& c : by_card[k])   // no blocks on this card: one by one, as by default
+                        if (e.empty() && adapt_copy_h2d(c.dst, c.src, c.n, st) != cudaSuccess) e = cudaGetErrorString(cudaGetLastError());
+                };
+                std::vector<std::thread> others;
+                for (size_t k = 1; k < by_card.size(); ++k)
+                    if (!by_card[k].empty()) others.emplace_back(copy_card, k);
+                copy_card(0);
+                for (std::thread& t : others) t.join();
+                for (const std::string& e : errs)
+                    if (!e.empty()) {
+                        std::fprintf(stderr, "strata serve: adaptive swap copy failed: %s\n", e.c_str());
+                        return false;
+                    }
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
 #if defined(STRATA_HAVE_Q4S)

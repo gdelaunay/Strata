@@ -330,6 +330,10 @@ public:
     /// threads pack them, one DMA moves a block.  Returns once they are on the card.  False with `err` empty: not possible
     /// here and nothing was copied.
     bool refill_blocks(const std::vector<RefillSlot>& slots, std::string& err);
+    /// Copies `n` bytes of `src` to `dst` for each job, in any order of `dst`, through the same pinned blocks: the threads
+    /// pack a few jobs at a time while the ones before are on the link.  Queued on return, and `after` (a stream of this
+    /// path's device) waits for them.  False with `err` empty: not possible here and nothing was copied.
+    bool copy_blocks(const std::vector<RefillSlot>& jobs, void* after, std::string& err);
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
     /// chunk, before on_chunk reports the chunk, so the draft layer can skip the chunk's cells.  Reset by every run.

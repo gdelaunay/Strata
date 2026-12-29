@@ -1848,7 +1848,11 @@ int block_stream_entries() {
 }
 /// The pinned host blocks of one prompt path, their copies' events and the threads that fill them.
 struct BlockHost {
-    static constexpr int kHosts = 3;
+    /// STRATA_PREFILL_BLOCK_HOSTS=N (default 3): packed blocks that can wait for the link or for ring slots, per card.
+    static int hosts() {
+        const char* v = std::getenv("STRATA_PREFILL_BLOCK_HOSTS");
+        return v != nullptr ? std::clamp(std::atoi(v), 2, 16) : 3;
+    }
     std::vector<uint8_t*> buf;
     std::vector<cudaEvent_t> done;
     size_t bytes = 0;
@@ -1856,7 +1860,7 @@ struct BlockHost {
 
     bool init(size_t block_bytes, int threads, int device) {
         bytes = block_bytes;
-        for (int h = 0; h < kHosts; ++h) {
+        for (int h = 0, n = hosts(); h < n; ++h) {
             void* p = nullptr;
             cudaEvent_t e = nullptr;
             if (cudaHostAlloc(&p, block_bytes, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); break; }
@@ -6223,6 +6227,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
         std::atomic<size_t> a_rec{0};   // 1 + the last entry whose copied event is recorded
         int64_t iss_waits = 0, iss_dedup = 0;
+        double iss_ring_ms = 0, iss_pack_ms = 0, launch_wait_ms = 0;   // block stream: who waited for whom
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -6230,6 +6235,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::OnDevice od(m.device);
                 if (bh != nullptr) {
                     for (size_t b = 0; b < blk.count(); ++b) {
+                        const auto tr = Clock::now();
                         while (!blk.issuable(b, a_consumed.load(std::memory_order_acquire))) {
                             if (a_stop.load(std::memory_order_acquire)) return;
                             std::this_thread::yield();
@@ -6237,6 +6243,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const auto th = Clock::now();
                         const uint8_t* hb = bh->fill->wait(b, a_stop);
                         if (hb == nullptr) return;
+                        iss_ring_ms += std::chrono::duration<double, std::milli>(th - tr).count();
+                        iss_pack_ms += ms_since(th);
                         const size_t d = b % blk.blocks, s0 = d * blk.per;
                         int prev = -1;
                         for (size_t sl = s0; sl < s0 + blk.per; ++sl) {
@@ -6356,8 +6364,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
-            if (!threaded_issue) return;
+            if (!threaded_issue || a_issued.load(std::memory_order_acquire) > k) return;
+            const auto tw = Clock::now();
             while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            launch_wait_ms += ms_since(tw);
         };
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
@@ -10675,8 +10685,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fflush(stderr);
             }
             if (bh != nullptr && pt.on)
-                std::fprintf(stderr, "strata prefill copies: %lld experts in %zu blocks, %lld release waits\n",
-                             (long long) iss_streamed, blk.count(), (long long) iss_waits);
+                std::fprintf(stderr, "strata prefill copies: %lld experts in %zu blocks, %lld release waits; the issuer waited %.0f ms for ring "
+                                     "slots, %.0f ms for a packed block; the launch thread waited %.0f ms for the issuer\n",
+                             (long long) iss_streamed, blk.count(), (long long) iss_waits, iss_ring_ms, iss_pack_ms, launch_wait_ms);
             if (copy_wait_dedupe && pt.on && bh == nullptr)
                 std::fprintf(stderr, "strata prefill copies: %lld slot waits, %lld skipped as the same release event\n",
                              (long long) iss_waits, (long long) iss_dedup);
@@ -13884,6 +13895,45 @@ bool Prefill::refill_blocks(const std::vector<RefillSlot>& slots, std::string& e
     const cudaError_t s = cudaStreamSynchronize(m.copy);
     if (e == cudaSuccess) e = s;
     if (e != cudaSuccess) err = std::string("prefill: refilling the lent slots: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
+bool Prefill::copy_blocks(const std::vector<RefillSlot>& jobs, void* after, std::string& err) {
+    if (jobs.empty()) return true;
+    if (!impl_ || !impl_->block_host) return false;
+    Impl& m = *impl_;
+    BlockHost& bh = *m.block_host;
+    block_stream::Plan plan;
+    plan.n = jobs.size();
+    plan.per = 4;   // small blocks: the first copy leaves early, and the threads stay ahead of the link
+    plan.blocks = plan.count();
+    plan.off.resize(plan.n);
+    plan.bytes.assign(plan.count(), 0);
+    for (size_t k = 0; k < plan.n; ++k) {
+        size_t& at = plan.bytes[plan.block_of(k)];
+        plan.off[k] = at;
+        at += (jobs[k].n + 255) / 256 * 256;
+        if (jobs[k].src == nullptr || jobs[k].dst == nullptr || at > bh.bytes) return false;
+    }
+    const core::OnDevice on_device(m.device);
+    bh.fill->start(plan, [&jobs](size_t k, uint8_t* dst) { std::memcpy(dst, jobs[k].src, jobs[k].n); });
+    struct Done {   // the threads read `jobs` and `plan`
+        BlockHost& b;
+        ~Done() { b.fill->finish(); }
+    } done{bh};
+    const std::atomic<bool> never{false};
+    cudaError_t e = cudaSuccess;
+    for (size_t b = 0; b < plan.count(); ++b) {
+        const uint8_t* host = bh.fill->wait(b, never);
+        for (size_t k = plan.begin_of(b); k < plan.end_of(b) && e == cudaSuccess; ++k)
+            e = cudaMemcpyAsync(jobs[k].dst, host + plan.off[k], jobs[k].n, cudaMemcpyHostToDevice, m.copy);
+        const cudaEvent_t landed = bh.done[b % bh.done.size()];
+        if (e == cudaSuccess) e = cudaEventRecord(landed, m.copy);
+        if (e == cudaSuccess && b + 1 == plan.count()) e = cudaStreamWaitEvent((cudaStream_t) after, landed, 0);
+        (void) cudaStreamQuery(m.copy);   // WDDM batches a stream's work until a driver call: hand it over now
+        bh.fill->issued(b);
+    }
+    if (e != cudaSuccess) err = std::string("prefill: copying experts by blocks: ") + cudaGetErrorString(e);
     return e == cudaSuccess;
 }
 
