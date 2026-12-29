@@ -7581,7 +7581,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!gated && !pruned_rows && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
-                        if (!(strata::kernels::pattn_mode() != 0 &&
+                        // STRATA_PATTN_RDNA2=1: the same bits on gfx103x, one wave a chunk and no partials
+                        if (!(strata::kernels::pattn_rdna2_mode() != 0 &&
+                              strata::kernels::qsa_pattn_rdna2_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                                                                     (uint64_t) m.attn_batch *
+                                                                         strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                                                                     m.attn, T, m.cs)) &&
+                            !(strata::kernels::pattn_mode() != 0 &&
                               strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
                                                                (uint64_t) m.attn_batch *
                                                                    strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),

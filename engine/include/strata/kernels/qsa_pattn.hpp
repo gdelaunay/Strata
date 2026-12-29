@@ -43,4 +43,16 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                               int64_t n_q, void* stream);
 
+/// STRATA_PATTN_RDNA2 (qsa_pattn_rdna2.cu, wave32 HIP builds): 0 off (default); 1 on.
+int pattn_rdna2_mode();
+
+/// The same contract as qsa_pattn_batch for gfx103x cards; false on every other card.  `_any_arch` skips the card test
+/// (qsa_pattn_rdna2_parity).
+bool qsa_pattn_rdna2_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                           const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                           void* stream);
+bool qsa_pattn_rdna2_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                    int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
+                                    int64_t n_q, void* stream);
+
 }  // namespace strata::kernels
