@@ -372,6 +372,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve import reply_ids  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -5532,6 +5533,7 @@ class Service:
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self.reply_ids: reply_ids.ReplyIds | None = None   # STRATA_REPLY_IDS: the replies as the model wrote them
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -7280,6 +7282,11 @@ class Service:
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
         encoded_ids = ids
+        if self.reply_ids is not None:
+            ids, turns = self.reply_ids.splice(ids)
+            if turns:
+                print(f"[strata] {turns} earlier repl{'y' if turns == 1 else 'ies'} sent to the engine as written, not as "
+                      "tokenized again", flush=True)
         thinking = thinking_enabled(kwargs)
         if thinking and not continuation_of(messages):
             thinking = not closed
@@ -8535,6 +8542,9 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    if (self.reply_ids is not None and not raw and finish in ("stop", "length") and not cancel.is_set()
+                            and prompt[:len(ids)] == ids):
+                        self.reply_ids.remember(ids, prompt[len(ids):] + seg)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -12334,6 +12344,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
+    if reply_ids.enabled(cfg) and svc.family == "qwen4":
+        svc.reply_ids = reply_ids.ReplyIds(svc.tok.decode, *svc.tok.encode("<|im_start|>" + IM_END, parse_special=True))
     svc.config_output_cap = max_tokens_from_config(cfg)  # a bad cap refuses to start instead of quietly vanishing
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
