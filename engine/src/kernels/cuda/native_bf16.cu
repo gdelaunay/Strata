@@ -1463,7 +1463,7 @@ static bool bf16_tc_enabled();
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
-                                   int64_t ldy_aux, void* stream) {
+                                   int64_t ldy_aux, void* stream, bool any_card) {
 #ifdef STRATA_Q4_OPT
     if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
@@ -1565,7 +1565,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
-    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
+    if ((strata::core::q4_opt_enabled() || any_card) && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux

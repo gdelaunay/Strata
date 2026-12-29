@@ -20,6 +20,12 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 /// relative to `parts` and `hits`) the expert's part is parts + hits (the add moe_hit_add made in place), then the combine as before.
 /// Only the k = 10 vec4 case; `native_moe_combine_hits_supported` says whether a call may use it.
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok);
+/// STRATA_FUSE_LAUNCHES=1: wait_flag_ge(flag, value), copy_rows_from_mapped, moe_hit_add, the shared expert's sigmoid scale
+/// (`sg`: its raw gate per token; nullptr: `shared` is scaled already) and native_moe_combine_multi in one launch, the same bits.
+/// `cpu`: the pool's rows in mapped host memory.
+void native_moe_combine_wait_hits(const uint32_t* flag, uint32_t value, const float* cpu, const float* hits, const int32_t* dst,
+                                  const int32_t* count, const float* weights, const float* shared, const float* sg, float* output,
+                                  int64_t n_embd, int64_t k, int n_tok, void* stream);
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);

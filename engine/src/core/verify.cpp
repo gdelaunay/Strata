@@ -743,6 +743,16 @@ bool fuse_hits_on() {
 #endif
 }
 
+// STRATA_FUSE_LAUNCHES=1 (off by default): a layer whose experts are partly resident (STRATA_VERIFY_DEVICE_HITS=1) in fewer launches.
+// A dependent launch costs ~1.8 us on gfx1032 whatever it does, and the steps around the experts are mostly that.  The
+// shared expert's gate rides in the router's product, its gate / up pair is one launch and it reads the experts' q8_1
+// image; the doorbell carries the hits plan; the wait for the CPU's rows, their copy, the hit add, the shared expert's
+// scale and the combine are one kernel.  The same bits.
+bool fuse_launches_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_LAUNCHES"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
 bool zero_copy_combine_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ZERO_COPY_COMBINE");
@@ -2499,6 +2509,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     cuda_provider::BoundMoEBlock moe_group[2]{};
 #endif
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+    bool fused_tail_[2] = {false, false};   // per group: STRATA_FUSE_LAUNCHES took this layer
     bool moe_ac_done_[2] = {false, false}; // per group: R9700 fused atomic combine into bo_
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     struct Sh9State {
@@ -4679,6 +4690,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
+        // STRATA_FUSE_LAUNCHES: this group's layer takes the fused launches (see fuse_launches_on)
+        const bool fused_tail = fuse_launches_on() && dev_hits && !layer_ar_here && !batch_rec_ && !tree_rec_ && !prof_on_ &&
+                                dec_batch && n > 1 && n <= 8 && remote_opt_ == nullptr && !always_publish_ && helper_ == nullptr && m_bal_ == nullptr &&
+                                m_ymiss_ != nullptr && hits_.d_res != nullptr && !sh_fork &&
+                                strata::kernels::cpu::expert_layout().native && native_moe_combine_enabled() &&
+                                shared_expert_native_bf16_enabled() &&
+#ifdef STRATA_WITH_LOOP
+                                !loop_on && !fetch_admit_active_ &&
+#endif
+#if defined(STRATA_USE_HIP)
+                                !g_doorbell_store &&
+#endif
+                                native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n) &&
+                                (((uintptr_t) (hit_out_ + (size_t) tb * K * N) | (uintptr_t) (m_x_ + tb * N) | (uintptr_t) xm) & 15u) == 0;
+        fused_tail_[grp] = fused_tail;
+        if (fused_tail && w_sgi == nullptr) w_sgi = v.get("ffn_gate_inp_shexp.weight");
         bool sg_ready = false;
         bool rsh_coop_done = false;
         moe_ac_done_[grp] = false;
@@ -4872,6 +4899,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // IQ1_M, --spec 4): the routing 3.34 -> 1.39 ms a window, decode +9%.  STRATA_ROUTE_PER_TOKEN=1 or
             // STRATA_ROUTE_WIN=0: the per-token calls.
             if (scratch_ss.meta_only) { err = "verify: moe_route_window cannot run on a metadata-only session"; return false; }
+            // STRATA_FUSE_LAUNCHES: moe_route_window's product and top-k, with the shared expert's gate as one more row
+            if (fused_tail && NE == 256 && w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr &&
+                w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
+                sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
+                                                         N, NE, n, (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs, true);
+                if (sg_ready) router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+            }
+            if (!sg_ready)
             if (!moe_route_window(wt, g, l, K, scratch_ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
@@ -4926,7 +4961,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
 #endif
-            if (dev_hits)
+            const bool bell_plan = fused_tail &&
+                doorbell_hits_plan(xm, ids_ + tb * K, (int64_t) n * N, n * (int) K, (int) K, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
+                                   hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+            if (bell_plan) {
+            } else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
@@ -4949,7 +4989,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (dev_pcie) {
+            if (bell_plan) {
+            } else if (dev_pcie) {
                 doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
                                       m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, ring, cs);
             } else if (remote_opt_ || always_publish_)
@@ -4989,10 +5030,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s &&
                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].d_type == strata::core::kNativeTypeQ4s;
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s_layer;
+            qdedup = (g_qdedup() || fused_tail) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s_layer;
 #else
             // native_quantize_q8_1 write the same bytes)
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            qdedup = (g_qdedup() || fused_tail) && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
@@ -5047,9 +5088,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     sh_q8_ready ? (const void*) (nat_xq_ + strata::core::sh_q8_reuse_byte_offset(tb, N)) : nullptr,
 #ifdef STRATA_Q4_OPT   // (lfuse_on is true for n == 1 on this shape; the gate / up pair bit stays n > 1)
-#define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0)
+#define STRATA_Q4_LFUSE_PAIR ((lfuse_on(n) || fused_tail) && n > 1 && g_lfuse_pair() ? 2 : 0)
 #else
-#define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && g_lfuse_pair() ? 2 : 0)
+#define STRATA_Q4_LFUSE_PAIR ((lfuse_on(n) || fused_tail) && g_lfuse_pair() ? 2 : 0)
 #endif
 #ifdef STRATA_WITH_LOOP
                                     (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR,
@@ -5064,7 +5105,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-            if (sg_gated_[grp]) {
+            if (sg_gated_[grp] && !fused_tail) {
                 const auto& layout = strata::kernels::cpu::expert_layout();
                 const auto* fmt = layout.native && (size_t) l < layout.fmt.size() ? &layout.fmt[(size_t) l] : nullptr;
                 const operations::MoEBlockDesc op{n, {(int) K, (int) N, (int) g.n_ff},
@@ -5270,18 +5311,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr && helper_ == nullptr;
-            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            const bool fused_tail = fused_tail_[grp];   // STRATA_FUSE_LAUNCHES: all of this in the combine's launch
+            const bool fuse_rows = !fused_tail && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr && helper_ == nullptr;
+            const bool combine_hits_ok = !fused_tail && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            if (!fuse_rows && !fused_tail) wait_flag_ge(m_flag_, ring, cs);
             if (helper_ != nullptr) wait_flag_ge(m_help_, ring, cs);   // the other card's rows are in m_ymiss_ too
             stamp(l, 23, grp);
-            if (zc_here) {
+            if (fused_tail) {
+            } else if (zc_here) {
                 // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
             } else if (fuse_rows)
                 copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
@@ -5292,7 +5335,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else
                 copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld, zero copy=%ld", (long) fuse_rows, (long) hits_in_combine, (long) zc_here);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (!hits_in_combine && !fused_tail) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
             if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
         } else {
             const bool use_skip = device_plan_ || dev_pcie;
@@ -5472,6 +5515,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (moe_ac_done_[grp]) {
             // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
+        } else if (fused_tail_[grp]) {   // STRATA_FUSE_LAUNCHES
+            strata::dispatch::note("combine layer: fused with the wait, the CPU's rows, the hits and the shared gate");
+            try {
+                native_moe_combine_wait_hits(m_flag_, ring, m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                             shared_ + tb * N, sg_gated_[grp] ? sh_g_ + tb : nullptr, bo_ + tb * N, N, K, n, cs);
+            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
