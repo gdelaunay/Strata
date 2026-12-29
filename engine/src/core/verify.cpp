@@ -1002,6 +1002,14 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (ca_cs_) {
+        cudaStreamSynchronize(ca_cs_);
+        if (ca_.counts != nullptr)
+            std::fprintf(stderr, "strata verify: STRATA_CACHE_AHEAD: device %d: %u layers read ahead, %u passed before their turn\n",
+                         (int) device_, ca_.counts[1], ca_.counts[2]);
+        strata::kernels::cache_ahead_free(ca_);
+        cudaStreamDestroy(ca_cs_);
+    }
     if (pcie_cs_) cudaStreamSynchronize(pcie_cs_);
     if (pc_cs_) cudaStreamSynchronize(pc_cs_);
 #ifdef STRATA_WITH_LOOP
@@ -2353,6 +2361,86 @@ void Verifier::init_res_check() {
 #endif
 }
 
+// A layer's resident dense weights, in the order the window reads them.  part: 0 the attention-side hyper-connection, 1 the mixer's
+// projections, 2 the FFN-side hyper-connection, 3 the router, 4 the rest (the shared expert).
+struct LayerWeight {
+    int part;
+    bool out;   // the mixer's output projection, read last of its part
+    const void* ptr;
+    uint64_t bytes;
+};
+static std::vector<std::vector<LayerWeight>> weights_by_layer(const WeightTable& wt, int64_t n_layers) {
+    std::vector<std::vector<LayerWeight>> per((size_t) n_layers);
+    for (const auto& kv : wt.all()) {
+        const std::string& nm = kv.first;
+        if (nm.compare(0, 4, "blk.") != 0) continue;
+        char* endp = nullptr;
+        const long li = std::strtol(nm.c_str() + 4, &endp, 10);
+        if (endp == nm.c_str() + 4 || li < 0 || li >= (long) n_layers) continue;
+        const WeightRef& w = kv.second;
+        const void* p = nullptr;
+        uint64_t b = 0;
+        if (w.hc_q8 != nullptr) { p = w.hc_q8; b = (uint64_t) w.elements / 32 * 34; }
+        else if (w.native_data != nullptr) { p = w.native_data; b = w.native_bytes; }
+        else if (w.data != nullptr && w.resident) { p = w.data; b = w.bytes; }
+        if (p == nullptr || b == 0) continue;
+        const int part = nm.find("hc_attn_") != std::string::npos ? 0
+                         : (nm.find("attn_") != std::string::npos || nm.find("ssm_") != std::string::npos || nm.find("indexer") != std::string::npos) ? 1
+                         : nm.find("hc_ffn_") != std::string::npos ? 2
+                         : nm.find("gate_inp") != std::string::npos ? 3 : 4;
+        per[(size_t) li].push_back({part, nm.find("ssm_out") != std::string::npos || nm.find("attn_output") != std::string::npos, p, b});
+    }
+    for (auto& v : per) std::stable_sort(v.begin(), v.end(), [](const LayerWeight& a, const LayerWeight& b) { return a.part < b.part; });
+    return per;
+}
+
+void Verifier::cache_ahead_start(int T) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_CACHE_AHEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!on || ca_state_ < 0 || ar_on() || layer_ar_.active || last_batch_ || has_active_tree()) return;
+    if (ca_state_ == 0) {
+        ca_state_ = -1;
+        const auto num = [](const char* k, double dflt) { const char* v = std::getenv(k); return v != nullptr && v[0] != '\0' ? std::atof(v) : dflt; };
+        const uint64_t first_max = (uint64_t) (num("STRATA_CACHE_AHEAD_MIB", 22.0) * 1048576.0);   // what is read before the layer starts
+        const uint64_t all_max = first_max + (uint64_t) (16u << 20);                               // the rest, while its first half runs
+        const auto per = weights_by_layer(*wt_, g_->n_layers);
+        std::vector<strata::kernels::CacheAheadStep> steps;
+        uint64_t big[2] = {0, 0};
+        for (int64_t l = lb_; l < le_; ++l) {
+            strata::kernels::CacheAheadStep st;
+            uint64_t n = 0, a = 0;
+            for (const LayerWeight& w : per[(size_t) l]) {
+                const bool early = w.part <= 1 && !w.out && st.second.empty();
+                const uint64_t room = (early ? first_max : all_max) - std::min(early ? first_max : all_max, n), b = std::min(w.bytes, room);
+                if (b == 0) continue;
+                (early ? st.first : st.second).push_back({w.ptr, b});
+                n += b;
+                if (early) a += b;
+            }
+            big[0] = std::max(big[0], a);
+            big[1] = std::max(big[1], n - a);
+            steps.push_back(std::move(st));
+        }
+        if (!strata::kernels::cache_ahead_build(steps, ca_) || cudaStreamCreateWithFlags(&ca_cs_, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata verify: STRATA_CACHE_AHEAD=1 is off on device %d: no room for its table or no stream\n", (int) device_);
+            return;
+        }
+        ca_.split = (float) num("STRATA_CACHE_AHEAD_SPLIT", 0.5);
+        ca_.blocks = std::max(1, (int) num("STRATA_CACHE_AHEAD_BLOCKS", 8));
+        ca_state_ = 1;
+        std::fprintf(stderr, "strata verify: STRATA_CACHE_AHEAD=1: layers %lld-%lld on device %d, up to %.1f + %.1f MiB of weights read ahead of each\n",
+                     (long long) lb_, (long long) le_ - 1, (int) device_, (double) big[0] / 1048576.0, (double) big[1] / 1048576.0);
+    }
+    if (ca_.counts[3] >= 3 && 2 * ca_.counts[3] > ca_windows_) {   // most windows never ring beside it: one hardware queue for both streams
+        ca_state_ = -1;
+        std::fprintf(stderr, "strata verify: STRATA_CACHE_AHEAD is off on device %d: its kernel does not run beside the window\n", (int) device_);
+        return;
+    }
+    if (!strata::kernels::cache_ahead_launch(ca_, m_seq_, groups_[T] > 0 ? groups_[T] : 1, ca_cs_)) { ca_state_ = -1; return; }
+    ++ca_windows_;
+    (void) cudaStreamQuery(ca_cs_);   // WDDM: submit now
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -2621,37 +2709,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     if (l2pf_cuda && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
         static const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
         l2pf.resize((size_t) g.n_layers);
-        std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);
-        for (const auto& kv : wt.all()) {
-            const std::string& nm = kv.first;
-            if (nm.compare(0, 4, "blk.") != 0) continue;
-            char* endp = nullptr;
-            const long li = std::strtol(nm.c_str() + 4, &endp, 10);
-            if (endp == nm.c_str() + 4 || li < 0 || li >= (long) g.n_layers) continue;
-            const WeightRef& w = kv.second;
-            const void* p = nullptr;
-            uint64_t b = 0;
-            if (w.hc_q8 != nullptr) { p = w.hc_q8; b = (uint64_t) w.elements / 32 * 34; }
-            else if (w.native_data != nullptr) { p = w.native_data; b = w.native_bytes; }
-            else if (w.data != nullptr && w.resident) { p = w.data; b = w.bytes; }
-            if (p == nullptr || b == 0) continue;
-            // the order the layer reads them: the attention-side hyper-connection, the mixer / projections, the FFN side
-            const int rank = nm.find("hc_attn_") != std::string::npos ? 0
-                             : (nm.find("attn_") != std::string::npos || nm.find("ssm_") != std::string::npos || nm.find("indexer") != std::string::npos) ? 1
-                             : nm.find("hc_ffn_") != std::string::npos ? 2
-                             : nm.find("gate_inp") != std::string::npos ? 3 : 4;
-            per[(size_t) li].push_back({rank, {p, b}});
-        }
+        const auto per = weights_by_layer(wt, g.n_layers);
         uint64_t max_layer = 0;
         for (int64_t li = 0; li < g.n_layers; ++li) {
-            auto& v = per[(size_t) li];
-            std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
             uint64_t kept = 0;
-            for (const auto& e : v) {
+            for (const LayerWeight& e : per[(size_t) li]) {
                 if (l2pf_mib > 0 && kept >= (uint64_t) l2pf_mib << 20) break;
-                uint64_t b = e.second.second;
+                uint64_t b = e.bytes;
                 if (l2pf_mib > 0 && kept + b > ((uint64_t) l2pf_mib << 20)) b = ((uint64_t) l2pf_mib << 20) - kept;
-                l2pf[(size_t) li].add(e.second.first, b);
+                l2pf[(size_t) li].add(e.ptr, b);
                 kept += b;
             }
             max_layer = std::max<uint64_t>(max_layer, (uint64_t) l2pf[(size_t) li].total_bytes);
@@ -6941,6 +7007,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
+        cache_ahead_start(T);
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
@@ -10483,6 +10550,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_ar_ = ar;
     bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);
+    cache_ahead_start(T);
     const cudaError_t le = cudaGraphLaunch(exec_w, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

@@ -37,6 +37,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/cache_ahead.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -969,6 +970,12 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
+    // STRATA_CACHE_AHEAD=1: the kernel beside each window that reads the next layers' weights ahead (strata/kernels/cache_ahead.hpp)
+    void cache_ahead_start(int T);
+    strata::kernels::CacheAheadPlan ca_;
+    cudaStream_t ca_cs_ = nullptr;
+    int ca_state_ = 0;   // 0: not built, 1: ready, -1: off
+    uint32_t ca_windows_ = 0;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     cudaStream_t pc_cs_ = nullptr;   // STRATA_PCIE_SIDE=1: PCIe expert share beside the VRAM hit experts
     cudaEvent_t ev_pc_fork_ = nullptr, ev_pc_join_ = nullptr;

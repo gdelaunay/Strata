@@ -92,6 +92,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/cache_ahead.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -1160,6 +1161,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(qsa_long_bench src/kernels/qsa_long_bench.cpp)
   target_include_directories(qsa_long_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_long_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(cache_ahead_bench src/kernels/cache_ahead_bench.cpp)
+  target_include_directories(cache_ahead_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(cache_ahead_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_executable(qsa_dattn_rdna2_bench src/kernels/qsa_dattn_rdna2_bench.cpp)
   target_include_directories(qsa_dattn_rdna2_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_dattn_rdna2_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
