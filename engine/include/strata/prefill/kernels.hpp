@@ -152,7 +152,12 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 /// out projection reads); y is FP32 scratch.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
-                    int64_t ld16 = 0);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
+                    int64_t ld16 = 0);
+/// STRATA_GDN_RDNA2=1 (gdn_rec_rdna2.cu, gfx103x): the state update and the raw output `y` of gdn_recurrence, the same bits,
+/// without the output normalization; false: not launched.  `_any_arch` skips the switch and the card test (gdn_rec_rdna2_bench).
+bool gdn_recurrence_rdna2(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream);
+bool gdn_recurrence_rdna2_any_arch(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                                   void* stream);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
 /// The kernels behind gdn_recurrence, for the parity test: 0 = the column-split kernels + the norm kernel (or the
 /// one-block-per-head kernel under STRATA_GDN_REC_HEADS), 1 = four lanes per column (no barrier per token) + the grid-stride norm, 2 = the
 /// one-block-per-head kernel (its fused norm rounds differently).  0 and 1 give the same bits.  On HIP, 0 and 1 run the opt-in
