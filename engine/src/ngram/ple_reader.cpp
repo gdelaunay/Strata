@@ -27,9 +27,16 @@ double ReaderStats::percentile(double q) const {
     return v[k];
 }
 
+double ReaderStats::blocked_percentile(double q) const {
+    ReaderStats s;
+    s.read_us = blocked_us;
+    return s.percentile(q);
+}
+
 namespace {
 
 constexpr size_t LATENCY_RING = 65536;
+constexpr size_t BLOCKED_RING = 4096;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
@@ -154,7 +161,7 @@ struct PleReader::Impl {
     uint32_t next_ticket = 1;
     RowCache cache;
     ReaderStats stats;
-    size_t ring_pos = 0;
+    size_t ring_pos = 0, blocked_pos = 0;
     double delay_us = 0;
     std::string error;
     // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
@@ -616,7 +623,11 @@ bool PleReader::collect(Ticket t, std::string& err) {
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
         if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
-        m.stats.wait_us += now_us() - start;
+        const double us = now_us() - start;
+        m.stats.wait_us += us;
+        const float held = us < 20.0 ? 0.0f : (float) us;
+        if (m.stats.blocked_us.size() < BLOCKED_RING) m.stats.blocked_us.push_back(held);
+        else m.stats.blocked_us[m.blocked_pos++ % BLOCKED_RING] = held;
         m.tickets.erase(it);
         return true;
     }
@@ -660,7 +671,7 @@ void PleReader::reset_stats() {
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();                     // the worker may be counting a keep-alive read
     m.stats = ReaderStats{};
-    m.ring_pos = 0;
+    m.ring_pos = m.blocked_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }

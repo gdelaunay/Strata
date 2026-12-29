@@ -264,6 +264,8 @@ public:
 
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
+    /// The direct reader's counters start again (STRATA_DECODE_TIMING reports one reply's reads).
+    void reset_io_stats();
     PleIo mode() const;
 
 private:

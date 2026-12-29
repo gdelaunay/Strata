@@ -39,6 +39,8 @@ struct ReaderStats {
     uint64_t late_injected = 0;   ///< reads delayed by fault injection
     uint64_t keepalive_reads = 0; ///< pages read only to keep the SSD awake (not in `reads`, `bytes` or latencies)
     double keepalive_us_max = 0;  ///< the slowest of them
+    std::vector<float> blocked_us; ///< last <= 4,096 `collect` calls: how long each waited (0: under 20 us, the rows were there)
+    double blocked_percentile(double q) const;
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
     double percentile(double q) const;
 };

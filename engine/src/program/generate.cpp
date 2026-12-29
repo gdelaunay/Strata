@@ -32827,6 +32827,7 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            if (dec_timing) ple_table.reset_io_stats();
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_commit_call = 0, dt_emit = 0;   // C7-probe: decomposition host de commit/emit (tw1->tw2)
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
@@ -35912,6 +35913,7 @@ int main(int argc, char** argv) {
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w,
                                  dt_commit_call / w, dt_emit / w);
                 }
+                if (const std::string io = ple_table.io_report(); !io.empty()) std::fprintf(stderr, "strata %s\n", io.c_str());
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
