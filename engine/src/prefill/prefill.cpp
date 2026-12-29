@@ -4977,9 +4977,10 @@ struct ColdTrace {
 };
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr, bool same_x = false) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
+    gm.same_x = same_x;   // the product just before this one read the same X
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
@@ -7004,7 +7005,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         m.gemm.keep_f16_cols = qkv_f16 ? ZV : 0;
                         if (!z_is_bf16 && (!kva_state_only || kva_gdn_norm) &&
-                            !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
+                            !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf, !qkv_is_bf16)) return false;
                         z_f16 = m.gemm.kept_f16;
                         m.gemm.keep_f16_cols = 0;
                     }
@@ -7127,13 +7128,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
 #endif
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf, true)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                    if (!kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf, !kv_cat_done)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
@@ -7791,7 +7792,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                             if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, kFF, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
 #endif
-                            if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+                            if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf, true)) return false;
 #ifdef STRATA_WITH_LOOP
                             if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, kFF, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
 #endif

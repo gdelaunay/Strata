@@ -542,7 +542,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/gdn_rec_rdna2.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/gdn_rec_rdna2.cu src/prefill/dense_i8_rdna2.cu src/prefill/prefill.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -1179,6 +1179,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(prefill_keep_f16_bench src/prefill/prefill_keep_f16_bench.cpp)
   target_include_directories(prefill_keep_f16_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(prefill_keep_f16_bench PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(dense_i8_rdna2_bench src/prefill/dense_i8_rdna2_bench.cpp)
+  target_include_directories(dense_i8_rdna2_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(dense_i8_rdna2_bench PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.

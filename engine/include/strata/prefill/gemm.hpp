@@ -32,6 +32,9 @@ public:
     /// start of FP32 row t, at the FP32 row stride.  `kept_f16` is set when one did; the caller clears both.
     int64_t keep_f16_cols = 0;
     bool kept_f16 = false;
+    /// Set before a native() call whose X is, unchanged, that of the native() call just before it: STRATA_PF_DENSE_I8 keeps its
+    /// INT8 image.  Every call clears it.
+    bool same_x = false;
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
     bool init(void* stream, int64_t scratch_elems, std::string& err);
@@ -137,6 +140,8 @@ private:
                   float beta, bool from_native);
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
+    const uint16_t* i8_x_ = nullptr;   // the activations whose INT8 image fills the scratch (STRATA_PF_DENSE_I8), and their shape
+    int64_t i8_t_ = 0, i8_k_ = 0;
     void* workspace_ = nullptr;
     bool external_ = false;
     // STRATA_DEQUANT_SIDE (set_dequant_side): the second scratch, the side stream and, per scratch, "the dequant
