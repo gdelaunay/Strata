@@ -116,6 +116,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/core/shared_idx_pool_contract.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
+#include "strata/kernels/qsa_prompt_select_rdna2.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -7308,7 +7309,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                                strata::kernels::kStepNBid)] + 1) : 0;
                     bool lsa_pooled_ready = false;
                     int64_t nb = 0;
-                    for (int64_t t0 = 0; t0 < T; t0 += nb) {
+#if defined(STRATA_GPU_METAL)
+                    constexpr bool r2_done = false;
+#else
+                    // STRATA_PSELECT_RDNA2: the whole chunk's selection from an INT8 scan (gfx103x), the same cells
+                    static const int64_t r2_min = strata::kernels::pselect_rdna2_min_blocks();
+                    static const bool r2_old = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                    const bool r2_done = r2_min >= 0 && layer_active_max > r2_min && !r2_old && !sel_paged_direct && !tp_ok &&
+                                         !(ignored > 0 && bound->prune) &&
+                                         strata::kernels::qsa_prompt_select_rdna2(
+                                             sel_pooled, m.q_idx, m.steps_dev, T, layer_active_max, m.cap, s, m.sel_ids, m.sel_scores,
+                                             (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), m.cs);
+#endif
+                    for (int64_t t0 = 0; !r2_done && t0 < T; t0 += nb) {
                         nb = std::min(m.sel_batch, T - t0);
                         float* scores = m.sel_scores;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER && !defined(STRATA_GPU_METAL)
