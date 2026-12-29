@@ -489,6 +489,12 @@ public:
     /// expert evicted on the host (the pool then computes it on the CPU) before the device table follows.  Also turns
     /// the device-planned layers (E-6) off, which read the device table this mode lets lag.  Before the first window
     /// (its graphs are captured there).
+    /// STRATA_PW_DEVICE_HITS=1, after set_always_publish(true) and before init: the layers stay planned on the device with windows
+    /// in flight.  Each doorbell says which routed experts the card's plan computes, and that answer goes into `view` (a
+    /// residency table by layer x expert: 0 = on the card, -1 = the pool's) before the pool is called, so the pool reads the
+    /// table the card used and not the host's, which may be ahead of it.  An eviction must reach the device's table before
+    /// its slot's fence.
+    void set_publish_hits(int32_t* view) { hit_view_ = view; }
     void set_always_publish(bool on) {
         always_publish_ = on;
         if (on) {
@@ -602,7 +608,7 @@ public:
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
     bool device_hits_active() const {
-        return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
+        return device_hits_ && no_pcie_share_ && !ar_on() && (!always_publish_ || hit_view_ != nullptr) && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
     }
     /// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: upload fixed-placement `[n_layers * n_expert]` device-visible pinned
@@ -774,6 +780,9 @@ private:
     // pipelined windows (pl_launch ...)
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
+    int32_t* hit_view_ = nullptr;   // set_publish_hits
+    std::vector<int32_t> plain_ids_;
+    const int32_t* pool_ids(int64_t layer, int tb, int n);
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);

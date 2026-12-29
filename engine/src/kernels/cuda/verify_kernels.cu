@@ -4352,8 +4352,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
 // the body of resident_hits_plan_kernel, shared with doorbell_hits_plan_kernel (NT threads, every one in every barrier)
 template <int NT>
-__device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restrict__ ids, int n, int k,
-                                                        const int32_t* __restrict__ res, int n_expert,
+__device__ __forceinline__ void resident_hits_plan_body(int32_t eid, int32_t slot, int n, int k,
                                                         const uint8_t* cache_base, const unsigned long long* slot_off,
                                                         long long blob, int32_t* __restrict__ pl, long long capx) {
     constexpr int NW = NT / 32;
@@ -4362,15 +4361,7 @@ __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restric
     __shared__ int32_t s_wsum[NW];
     const int tid = threadIdx.x;
 
-    int32_t eid = -1;
-    int32_t slot = -1;
-    if (tid < n) {
-        eid = ids[tid];
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        s_ids[tid] = slot >= 0 ? eid : -1;
-    } else {
-        s_ids[tid] = -1;
-    }
+    s_ids[tid] = slot >= 0 ? eid : -1;
     __syncthreads();
 
     int first_j = tid;
@@ -4451,23 +4442,36 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
                                                                 int32_t* __restrict__ pl, long long capx) {
-    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+    const int32_t eid = threadIdx.x < (unsigned) n ? ids[threadIdx.x] : -1;
+    resident_hits_plan_body<NT>(eid, eid >= 0 && eid < n_expert ? res[eid] : -1, n, k, cache_base, slot_off, blob, pl, capx);
 }
 
-// STRATA_FUSE_LAUNCHES: doorbell_publish_res, then resident_hits_plan, in one launch
+// STRATA_FUSE_LAUNCHES: doorbell_publish_res, then resident_hits_plan, in one launch.  mark: a published id carries kPublishedHit
+// where this plan computes it on the card; the table may change under this kernel then (--pipeline-windows), so an expert's
+// first row reads it for all of them, once
 template <int NT>
 __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                                                 int nx, int n, int k, float* x_out, int32_t* ids_out, uint32_t* seq,
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+                                                                int32_t* __restrict__ pl, long long capx, bool mark) {
     const int tid = threadIdx.x;
+    const int32_t id = tid < n ? ids[tid] : -1;
+    int32_t slot = id >= 0 && id < n_expert ? res[id] : -1;
+    if (mark) {
+        __shared__ int32_t s_id[NT], s_slot[NT];
+        s_id[tid] = id;
+        s_slot[tid] = slot;
+        __syncthreads();
+        int j = 0;
+        while (j < tid && s_id[j] != id) ++j;
+        slot = s_slot[j];
+    }
     int any_miss = 0;
     if (tid < n) {
-        const int32_t id = ids[tid];
-        ids_out[tid] = id;
-        if (id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+        ids_out[tid] = mark && slot >= 0 ? id | kPublishedHit : id;
+        if (slot < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -4480,7 +4484,7 @@ __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __r
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
         __threadfence_system();
     }
-    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+    resident_hits_plan_body<NT>(id, slot, n, k, cache_base, slot_off, blob, pl, capx);
 }
 
 template <int NT>
@@ -5401,12 +5405,12 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 bool doorbell_hits_plan(const float* x, const int32_t* ids, int64_t nx, int n_entries, int k, float* x_out, int32_t* ids_out,
                         uint32_t* d_seq, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                        long long capx, void* stream) {
+                        long long capx, bool mark, void* stream) {
     if (n_entries < 1 || n_entries > kResidentPlanNarrow || (nx & 3) != 0 || res_layer == nullptr ||
         (((uintptr_t) x | (uintptr_t) x_out) & 15u) != 0)
         return false;
     doorbell_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
-        x, ids, (int) nx, n_entries, k, x_out, ids_out, d_seq, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+        x, ids, (int) nx, n_entries, k, x_out, ids_out, d_seq, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, mark);
     check("doorbell_hits_plan");
     return true;
 }

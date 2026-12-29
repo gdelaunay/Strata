@@ -17813,6 +17813,14 @@ int main(int argc, char** argv) {
             if (st == 0) return par == 0 ? ver : ver_b;
             return par == 0 ? stages[(size_t) st - 1]->ver : stages[(size_t) st - 1]->ver_b;
         };
+        // STRATA_PW_DEVICE_HITS=1 (off by default): STRATA_VERIFY_DEVICE_HITS and STRATA_FUSE_LAUNCHES with --pipeline-windows.  The
+        // card plans its hits from its own table and says which with each doorbell; the pool reads that answer in pw_view.
+        const bool pw_hits = pipe && !o.adapt_async && !host_res.empty() && [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_PW_DEVICE_HITS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        std::vector<int32_t> pw_view;
+        if (pw_hits) pw_view = host_res;
         if (pipe) {
             bool ok_p = true;
             ok_p = cudaStreamCreateWithFlags(&pl_stream[0], cudaStreamNonBlocking) == cudaSuccess;   // the current card
@@ -17825,7 +17833,9 @@ int main(int argc, char** argv) {
                 for (int par = 0; par < 2; ++par) {
                     stage_ver_p(st, par).set_stream(pl_stream[(size_t) st]);
                     stage_ver_p(st, par).set_always_publish(true);
+                    if (pw_hits) stage_ver_p(st, par).set_publish_hits(pw_view.data());
                 }
+            if (pw_hits) drive.d.host_res = pw_view.data();   // the pool's answer to "is it on the card" (Verifier::set_publish_hits)
         }
         if (n_stages > 1) {
             // pipelined slot groups write their rows at hbase = group * rows-per-group, so with more than
@@ -20309,7 +20319,7 @@ int main(int argc, char** argv) {
             return d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : on_split && !split_ok ? "a layer split" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+                              : o.pipeline_windows > 0 && !(split_ok && pw_hits) ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
         };
         const char* no_pcie_block = no_pcie_block_of(false);
         const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
@@ -20339,11 +20349,15 @@ int main(int argc, char** argv) {
             const auto share_off = [&](bool v) {
                 ver.set_no_pcie_share(v);
                 for (auto& st : stages) st->ver.set_no_pcie_share(v);
+                if (!pw_hits) return;
+                ver_b.set_no_pcie_share(v);
+                for (auto& st : stages) st->ver_b.set_no_pcie_share(v);
             };
             if (off == nullptr) {
                 share_off(true);
-                if (!ver.device_hits_active() ||
-                    !std::all_of(stages.begin(), stages.end(), [](const auto& st) { return st->ver.device_hits_active(); })) {
+                if (!ver.device_hits_active() || (pw_hits && !ver_b.device_hits_active()) ||
+                    !std::all_of(stages.begin(), stages.end(), [&](const auto& st) {
+                        return st->ver.device_hits_active() && (!pw_hits || st->ver_b.device_hits_active()); })) {
                     share_off(false);
                     off = "a stage cannot plan on its card";
                 }
@@ -20987,7 +21001,7 @@ int main(int argc, char** argv) {
             // Verifier::set_always_publish); then every copy into their slots waits until all the work the stages'
             // streams hold now has completed: any window that may still read those slots was launched before this.
             std::vector<int32_t> fenced_slots;
-            if (adapt_fence && !swaps.empty()) {
+            if ((adapt_fence || pw_hits) && !swaps.empty()) {
                 for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
                     const size_t out = (size_t) s.out_layer * g.n_expert + s.out;
@@ -20998,7 +21012,11 @@ int main(int argc, char** argv) {
                     host_res[out] = strata::core::kNotResident;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                adapt_fence();
+                if (pw_hits && res_upload() != cudaSuccess) {   // the card plans its own hits: no window launched from here on may use these slots
+                    std::fprintf(stderr, "strata serve: the residency table update failed\n");
+                    return false;
+                }
+                if (adapt_fence) adapt_fence();
             }
             bool main_live = false;
             // STRATA_DMA_BATCH (F12): the main device's copies as one cudaMemcpyBatchAsync (mode 0: one each)

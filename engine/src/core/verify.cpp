@@ -2087,7 +2087,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if defined(STRATA_GPU_METAL)
         device_hits_ = false;
 #else
-        device_hits_ = (!all_resident_ || hits.leaves) && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
+        device_hits_ = (!all_resident_ || hits.leaves) && (!always_publish_ || hit_view_ != nullptr) && hits.d_res != nullptr && hits.cache_base != nullptr &&
                        device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
 #endif
         device_pcie_fill_ = false;
@@ -2321,6 +2321,25 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 }
 
 #endif
+
+// The ids a doorbell published for rows tb .. tb + n - 1 of `layer`, without the card's marks (set_publish_hits: those go into the view).
+const int32_t* Verifier::pool_ids(int64_t layer, int tb, int n) {
+    const int32_t* pub = h_ids_ + (size_t) tb * ss_->k;
+    if (hit_view_ == nullptr) return pub;
+    int32_t* const row = hit_view_ + (size_t) layer * g_->n_expert;
+    if (last_batch_ || !device_hits_active()) {   // no marks: the host's own table
+        if (hits_.h_res != nullptr) std::copy_n(hits_.h_res + (size_t) layer * g_->n_expert, g_->n_expert, row);
+        return pub;
+    }
+    const size_t m = (size_t) n * ss_->k;
+    plain_ids_.resize(m);
+    for (size_t i = 0; i < m; ++i) {
+        const int32_t v = ((const volatile int32_t*) pub)[i], id = v >= 0 ? v & ~strata::kernels::kPublishedHit : v;
+        plain_ids_[i] = id;
+        if (id >= 0 && id < g_->n_expert) row[id] = id != v ? 0 : -1;
+    }
+    return plain_ids_.data();
+}
 
 void Verifier::init_res_check() {
     const int32_t* res = remote_opt_ || always_publish_ ? nullptr : hits_.d_res;
@@ -4692,7 +4711,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         // STRATA_FUSE_LAUNCHES: this group's layer takes the fused launches (see fuse_launches_on)
         const bool fused_tail = fuse_launches_on() && dev_hits && !layer_ar_here && !batch_rec_ && !tree_rec_ && !prof_on_ &&
-                                dec_batch && n > 1 && n <= 8 && remote_opt_ == nullptr && !always_publish_ && helper_ == nullptr && m_bal_ == nullptr &&
+                                dec_batch && n > 1 && n <= 8 && remote_opt_ == nullptr && (!always_publish_ || hit_view_ != nullptr) && helper_ == nullptr && m_bal_ == nullptr &&
                                 m_ymiss_ != nullptr && hits_.d_res != nullptr && !sh_fork &&
                                 strata::kernels::cpu::expert_layout().native && native_moe_combine_enabled() &&
                                 shared_expert_native_bf16_enabled() &&
@@ -4961,10 +4980,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
 #endif
-            const bool bell_plan = fused_tail &&
+            const bool mark_hits = dev_hits && hit_view_ != nullptr;   // every layer's doorbell says what the card computes
+            const bool bell_plan = (fused_tail || mark_hits) &&
                 doorbell_hits_plan(xm, ids_ + tb * K, (int64_t) n * N, n * (int) K, (int) K, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
                                    hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, mark_hits, cs);
+            if (mark_hits && !bell_plan) { err = "verify: STRATA_PW_DEVICE_HITS: the doorbell cannot carry the hits plan"; return false; }
             if (bell_plan) {
             } else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -7177,7 +7198,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, pool_ids(l, tb, n), n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
@@ -10565,7 +10586,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, pool_ids(l, tb, n), n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
