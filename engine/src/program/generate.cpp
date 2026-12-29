@@ -30099,6 +30099,58 @@ int main(int argc, char** argv) {
                 p.lent_chunk = 0;
                 return true;
             };
+            // STRATA_REFILL_FAST=1 (off by default): the lent slots come back through the prompt path's pinned blocks, a copy
+            // of ~16 slots at a time packed by its threads, on every card at once - and the first card's while the later
+            // stages still read the last chunk (refill_early).  The default queues them one by one from pageable RAM, which
+            // HIP on Windows copies on this thread, card after card: 655 ms for 2 x 1.09 GiB on 2x RX 6600.  The same bytes
+            // into the same slots.  It needs STRATA_PREFILL_BLOCK_STREAM; a part it cannot take goes the old way.
+            static const bool refill_fast = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_REFILL_FAST"); return v != nullptr && std::atoi(v) != 0; }();
+            bool refill_upload_due = false;   // a part came back before `refill`: the residency tables are still the loan's
+            using RefillSlots = std::vector<strata::prefill::Prefill::RefillSlot>;
+            auto refill_slots = [&](PfPart& p, RefillSlots& out) -> bool {   // (reads the expert source: on the loop's thread)
+                out.clear();
+                if (p.sp == nullptr || p.cache == nullptr || p.lent.empty()) return false;
+                std::vector<std::pair<int32_t, int32_t>> by_slot;
+                by_slot.reserve(p.lent.size());
+                for (const auto& [i, slot] : p.lent) by_slot.emplace_back(slot, i);
+                std::sort(by_slot.begin(), by_slot.end());
+                out.reserve(by_slot.size());
+                for (const auto& [slot, i] : by_slot) {
+                    const int64_t l = pair_at(i) / g.n_expert, ex = pair_at(i) % g.n_expert;
+#if defined(STRATA_HAVE_Q4S)
+                    if (strata::kernels::cpu::expert_layout().sk) return false;
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l, ex);
+#else
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                    if (srcp->transient(l, ex)) return false;   // assembled in a buffer that does not last
+                    out.push_back({srcp->blob_stable(l, ex), p.cache->device_slot(slot), nb, p.cache->slot_capacity(slot)});
+                }
+                return true;
+            };
+            auto refill_part_fast = [&](PfPart& p, const RefillSlots& slots, bool& took, std::string& e) -> bool {
+                took = false;
+                const strata::core::OnDevice on(p.dev);
+                if (!p.sp->idle(e)) return false;
+                if (p.first_now >= 0 && (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e))) return false;
+                if (!p.sp->refill_blocks(slots, e)) return e.empty();
+                for (const auto& [i, slot] : p.lent) res_at((size_t) i) = slot;
+                took = true;
+                return true;
+            };
+            auto refill_early = [&](PfPart& p, const RefillSlots& slots, std::string& e) -> bool {
+                const auto t_rf = Clock::now();
+                const size_t n_lent = p.lent.size();
+                bool took = false;
+                if (!refill_part_fast(p, slots, took, e)) return false;
+                if (!took) return true;
+                refill_upload_due = true;
+                if (!refill_wait(p, e)) return false;
+                if (trace)
+                    std::fprintf(stderr, "strata trace: STRATA_REFILL_FAST: %zu slots of the first card back in %.1f ms, beside the last chunk\n", n_lent,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
+                return true;
+            };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
                 if (p.lent.empty()) {
                     if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
@@ -30119,6 +30171,30 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+                if (refill_fast && n_parts > 0) {
+                    struct Job { PfPart* p; RefillSlots slots; std::string err; bool ok = true, took = false; std::thread th; };
+                    std::vector<Job> jobs;
+                    for (PfPart& p : pf_parts) {
+                        RefillSlots slots;
+                        if (refill_slots(p, slots)) { jobs.emplace_back(); jobs.back().p = &p; jobs.back().slots = std::move(slots); }
+                    }
+                    for (size_t k = 1; k < jobs.size(); ++k)
+                        jobs[k].th = std::thread([&refill_part_fast, &j = jobs[k]] { j.ok = refill_part_fast(*j.p, j.slots, j.took, j.err); });
+                    if (!jobs.empty()) jobs[0].ok = refill_part_fast(*jobs[0].p, jobs[0].slots, jobs[0].took, jobs[0].err);
+                    for (Job& j : jobs)
+                        if (j.th.joinable()) j.th.join();
+                    for (Job& j : jobs) {
+                        if (!j.ok) { e = j.err; return false; }
+                        if (j.took && !refill_wait(*j.p, e)) return false;
+                    }
+                    if (static bool said = false; !said) {
+                        said = true;
+                        size_t took = 0;
+                        for (const Job& j : jobs) took += j.took ? 1 : 0;
+                        std::fprintf(stderr, "strata serve: STRATA_REFILL_FAST=1: %zu of %lld cards give their slots back in blocks%s\n", took, (long long) n_parts,
+                                     took == (size_t) n_parts ? "" : " (the others one by one: it needs STRATA_PREFILL_BLOCK_STREAM and an expert source in RAM)");
+                    }
+                }
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -30128,7 +30204,8 @@ int main(int argc, char** argv) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
-                if (n_parts > 0) res_upload();
+                if (n_parts > 0 || refill_upload_due) res_upload();
+                refill_upload_due = false;
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
@@ -30168,6 +30245,7 @@ int main(int argc, char** argv) {
             };
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+            int64_t rf_early_at = -1;   // STRATA_REFILL_FAST: the read that ends here is the request's last batched one
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
                 itl_lent_capped = false;
@@ -31021,7 +31099,11 @@ int main(int argc, char** argv) {
                         const char* term_prune_env = ::strata::program::RuntimeConfig::value("STRATA_PF_TERMINAL_PRUNE");
                         const bool term_prune_on = term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0;
                         strata::prefill::TerminalRead consumer(&sp, first, term_prune_on);
+                        RefillSlots rf_slots;
+                        if (refill_fast && r == rf_early_at && !conc_read && refill_slots(pf_parts.front(), rf_slots))
+                            sp.on_first_stage_done = [&](std::string& re) { return refill_early(pf_parts.front(), rf_slots, re); };
                         run_ok = sp.run(ids.data() + q, r - q, q, e, admit_slot < 0);
+                        sp.on_first_stage_done = nullptr;
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());
@@ -32293,7 +32375,16 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+                rf_early_at = -1;
+                if (refill_fast && !win && !stages.empty()) {   // no later part of this prompt is read in batches
+                    int64_t from = to;
+                    bool last = true;
+                    for (const int64_t later : cuts)
+                        if (later > from) { last = last && windows_ok(from, later); from = later; }
+                    if (last) rf_early_at = to;
+                }
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                rf_early_at = -1;
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();

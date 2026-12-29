@@ -317,6 +317,19 @@ public:
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
     int64_t stopped_at() const { return stopped_at_; }
+
+    /// Layer split: `run` calls it on its caller's thread once the first stage has handed its last chunk over, while the
+    /// later stages still read it.  The first stage's buffers and card are free from here to the end of the run
+    /// (STRATA_REFILL_FAST gives that card's lent slots back meanwhile).  Not called when a stage may use another one's
+    /// buffers (set_stage_helper) or the run stopped early.
+    std::function<bool(std::string& err)> on_first_stage_done;
+
+    /// One lent slot to restore: `n` bytes of `src` to `dst`, then zeros up to 512 bytes, `cap` bytes in all at most.
+    struct RefillSlot { const uint8_t* src; uint8_t* dst; size_t n, cap; };
+    /// Restores neighbouring slots (ascending `dst`) through this path's pinned blocks (STRATA_PREFILL_BLOCK_STREAM): its
+    /// threads pack them, one DMA moves a block.  Returns once they are on the card.  False with `err` empty: not possible
+    /// here and nothing was copied.
+    bool refill_blocks(const std::vector<RefillSlot>& slots, std::string& err);
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
     /// chunk, before on_chunk reports the chunk, so the draft layer can skip the chunk's cells.  Reset by every run.

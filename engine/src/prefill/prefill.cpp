@@ -13835,6 +13835,58 @@ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::st
 }
 
 #endif
+bool Prefill::refill_blocks(const std::vector<RefillSlot>& slots, std::string& err) {
+    if (slots.empty()) return true;
+    if (!impl_ || !impl_->block_host) return false;
+    Impl& m = *impl_;
+    BlockHost& bh = *m.block_host;
+    for (size_t k = 0; k < slots.size(); ++k)
+        if (slots[k].src == nullptr || slots[k].n > slots[k].cap || (k > 0 && slots[k].dst != slots[k - 1].dst + slots[k - 1].cap)) return false;
+    const auto used = [](const RefillSlot& s) { return std::min(s.cap, s.n + 512); };
+    block_stream::Plan plan;
+    plan.n = slots.size();
+    // the most slots every block can hold: they keep their distances on the card, so a block is one copy
+    for (plan.per = (size_t) block_stream::kMaxEntries; plan.per > 1; --plan.per) {
+        bool fits = true;
+        for (size_t b = 0; fits && b < plan.count(); ++b) {
+            const RefillSlot& z = slots[plan.end_of(b) - 1];
+            fits = (size_t) (z.dst - slots[plan.begin_of(b)].dst) + used(z) <= bh.bytes;
+        }
+        if (fits) break;
+    }
+    if (plan.per < 2) return false;
+    plan.blocks = plan.count();
+    plan.off.resize(plan.n);
+    plan.bytes.resize(plan.count());
+    for (size_t k = 0; k < plan.n; ++k) plan.off[k] = (size_t) (slots[k].dst - slots[plan.begin_of(plan.block_of(k))].dst);
+    for (size_t b = 0; b < plan.count(); ++b) {
+        const size_t z = plan.end_of(b) - 1;
+        plan.bytes[b] = plan.off[z] + used(slots[z]);
+    }
+    const core::OnDevice on_device(m.device);
+    bh.fill->start(plan, [&slots, used](size_t k, uint8_t* dst) {
+        const RefillSlot& s = slots[k];
+        std::memcpy(dst, s.src, s.n);
+        std::memset(dst + s.n, 0, used(s) - s.n);
+    });
+    struct Done {   // the threads read `slots` and `plan`
+        BlockHost& b;
+        ~Done() { b.fill->finish(); }
+    } done{bh};
+    const std::atomic<bool> never{false};
+    cudaError_t e = cudaSuccess;
+    for (size_t b = 0; b < plan.count() && e == cudaSuccess; ++b) {
+        const uint8_t* host = bh.fill->wait(b, never);
+        e = cudaMemcpyAsync(slots[plan.begin_of(b)].dst, host, plan.bytes[b], cudaMemcpyHostToDevice, m.copy);
+        if (e == cudaSuccess) e = cudaEventRecord(bh.done[b % bh.done.size()], m.copy);
+        bh.fill->issued(b);
+    }
+    const cudaError_t s = cudaStreamSynchronize(m.copy);
+    if (e == cudaSuccess) e = s;
+    if (e != cudaSuccess) err = std::string("prefill: refilling the lent slots: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
 bool Prefill::drain_pipeline(std::string& err) {
     bool ok = true;
 
@@ -14002,10 +14054,22 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
 
+    bool first_ok = true;
+    std::string first_err;
+    if (body_ok && next_ != nullptr && on_first_stage_done && stopped_at_ < 0) {
+        bool helped = false;
+        for (const Prefill* p = this; p != nullptr; p = p->next_) helped = helped || (p->impl_ && (p->impl_->help_pp || p->impl_->pp));
+        if (!helped) first_ok = on_first_stage_done(first_err);
+    }
+
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
 
     if (!body_ok) return false;
+    if (!first_ok) {
+        err = first_err;
+        return false;
+    }
     if (!drain_ok) {
         err = drain_err;
         return false;
