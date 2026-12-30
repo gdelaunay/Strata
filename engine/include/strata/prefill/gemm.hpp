@@ -35,6 +35,10 @@ public:
     /// Set before a native() call whose X is, unchanged, that of the native() call just before it: STRATA_PF_DENSE_I8 keeps its
     /// INT8 image.  Every call clears it.
     bool same_x = false;
+    /// STRATA_PF_DENSE_I8 (dense_i8_rdna2.hpp): Y[T, N] = X . W^T from the weight's own blocks times the decode path's q8_1 activations, whose image takes the
+    /// scratch the FP16 weight would, as many tokens at a time as it holds.  X FP16 or BF16; `same`: the image is already there.  False: not taken.
+    bool dense_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
+                  int64_t ldx = 0, bool same = false);
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
     bool init(void* stream, int64_t scratch_elems, std::string& err);
@@ -100,6 +104,7 @@ public:
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
+    bool f16_io() const { return f16_io_; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
     /// Blackwell MXFP8 BF16-weight GEMM consuming pre-quantized (X_fp8, X_sf) from a fused producer (returns false if unavailable).

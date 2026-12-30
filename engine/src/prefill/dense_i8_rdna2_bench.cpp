@@ -1,6 +1,8 @@
 // src/prefill/dense_i8_rdna2_bench.cpp - STRATA_PF_DENSE_I8's kernels: every format and shape against native_mmvq (the decode
 // path's product on the same q8_1 blocks), then their time against Gemm::native's FP16 product.
 //
+// The hyper-connections' two (level 2 of the flag) are counted apart.
+//
 //     dense_i8_rdna2_bench [tokens of the timing, default 4096; 0 = parity only] [device, default 0]
 //
 // Exit code 1 when an output is further than 2e-5 of its row's rms from native_mmvq's, or a FP16 output is not the FP32 one rounded.
@@ -36,6 +38,7 @@ const Case CASES[] = {
     {"out Q4_K", 12, 4096, 2048, 144, {0, 2}, {2, 5}, false},     {"out Q5_K", 13, 4096, 2048, 176, {0, 2}, {15, 5}, false},
     {"out Q6_K", 14, 4096, 2048, 210, {208, -1}, {6, 3}, false},  {"out IQ4_XS", 23, 4096, 2048, 136, {0, -1}, {1, 3}, false},
     {"k/v Q8_0", 8, 2048, 512, 0, {-1, -1}, {12, 8}, true},
+    {"hc down Q8_0", 8, 8192, 256, 0, {-1, -1}, {48, 32}, false}, {"hc up Q8_0", 8, 256, 8192, 0, {-1, -1}, {48, 32}, false},
 };
 
 void ck(cudaError_t e, const char* what) {
@@ -105,6 +108,24 @@ int parity(cudaStream_t s) {
             P::dense_i8_rdna2_quantize(dx, ldx, image, T, c.k, s);
             P::dense_i8_rdna2_product(image, c.type, dw, y, T, n, c.k, ldy, false, s);
             P::dense_i8_rdna2_product(image, c.type, dw, yh, T, n, c.k, ldy, true, s);
+            // the same values from BF16: those of 8 significant bits
+            std::vector<uint16_t> xb(x.size()), xs(x.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                xs[i] = (uint16_t) (x[i] & ~7u);
+                const float v = half_to_float(xs[i]);
+                uint32_t u;
+                std::memcpy(&u, &v, 4);
+                xb[i] = (uint16_t) (u >> 16);
+            }
+            std::vector<uint8_t> images[2] = {std::vector<uint8_t>(image_bytes), std::vector<uint8_t>(image_bytes)};
+            for (int bf = 0; bf < 2; ++bf) {
+                ck(cudaMemset(image, 0, image_bytes), "image");
+                ck(cudaMemcpy(dx, (bf ? xb : xs).data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+                P::dense_i8_rdna2_quantize(dx, ldx, image, T, c.k, s, bf != 0);
+                ck(cudaStreamSynchronize(s), "sync");
+                ck(cudaMemcpy(images[bf].data(), image, image_bytes, cudaMemcpyDeviceToHost), "image");
+            }
+            const bool same_image = images[0] == images[1];
             std::vector<float> r((size_t) T * n), a((size_t) T * ldy), h((size_t) T * ldy);
             ck(cudaStreamSynchronize(s), "sync");
             ck(cudaMemcpy(r.data(), ref, r.size() * 4, cudaMemcpyDeviceToHost), "ref");
@@ -126,9 +147,9 @@ int parity(cudaStream_t s) {
                 }
                 for (int i = n; i < ldy; ++i) { uint32_t u; std::memcpy(&u, &a[(size_t) t * ldy + i], 4); outside += u != 0x7f7f7f7fu; }
             }
-            const bool ok = worst < 2e-5 && half_bad == 0 && outside == 0;
+            const bool ok = worst < 2e-5 && half_bad == 0 && outside == 0 && same_image;
             bad += !ok;
-            std::printf("%-13s T %3d | worst difference %.1e of the row's rms | FP16 outputs off %lld, written outside %lld | %s\n", c.name, T, worst, half_bad, outside, ok ? "ok" : "BAD");
+            std::printf("%-13s T %3d | worst difference %.1e of the row's rms | FP16 outputs off %lld, written outside %lld%s | %s\n", c.name, T, worst, half_bad, outside, same_image ? "" : ", BF16 input differs", ok ? "ok" : "BAD");
             for (void* p : {(void*) dx, (void*) dxf, (void*) ref, (void*) y, (void*) yh, (void*) xq, (void*) image}) cudaFree(p);
         }
         cudaFree(dw);
@@ -164,8 +185,8 @@ void timing(int T, cudaStream_t s) {
     };
     std::printf("\n%d tokens, ms a product\n%-13s %9s %9s %9s %6s\n", T, "case", "FP16", "quantize", "INT8", "ratio");
     float* y = dev<float>((size_t) T * 8192);
-    uint8_t* image = dev<uint8_t>((size_t) (T + 63) / 64 * 64 * 4096 * 5 / 4);
-    double chunk[2][2] = {};
+    uint8_t* image = dev<uint8_t>((size_t) (T + 63) / 64 * 64 * 8192 * 5 / 4);
+    double chunk[2][2][2] = {};   // [the hyper-connections (level 2 of the flag)][card][FP16, INT8]
     for (const Case& c : CASES) {
         const auto w = weights(c, c.n, rng);
         uint8_t* dw = dev<uint8_t>(w.size() + 64);
@@ -178,11 +199,15 @@ void timing(int T, cudaStream_t s) {
         const double i = ms([&] { P::dense_i8_rdna2_product(image, c.type, dw, y, T, c.n, c.k, c.n, false, s); });
         const double whole = i + (c.reuse ? 0.0 : q);
         std::printf("%-13s %9.3f %9.3f %9.3f %5.2fx\n", c.name, f, q, i, f / whole);
-        for (int k = 0; k < 2; ++k) { chunk[k][0] += c.calls[k] * f; chunk[k][1] += c.calls[k] * whole; }
+        for (int k = 0; k < 2; ++k) { double* t = chunk[c.name[0] == 'h'][k]; t[0] += c.calls[k] * f; t[1] += c.calls[k] * whole; }
         cudaFree(dw);
         cudaFree(dx);
     }
-    for (int k = 0; k < 2; ++k) std::printf("a chunk's products on card %d's layers, timed on this card: FP16 %.1f ms, INT8 %.1f ms (%+.1f)\n", k, chunk[k][0], chunk[k][1], chunk[k][1] - chunk[k][0]);
+    for (int hc = 0; hc < 2; ++hc)
+        for (int k = 0; k < 2; ++k) {
+            const double* t = chunk[hc][k];
+            std::printf("a chunk's %s on card %d's layers, timed on this card: FP16 %.1f ms, INT8 %.1f ms (%+.1f)\n", hc ? "hyper-connections" : "products", k, t[0], t[1], t[1] - t[0]);
+        }
 }
 
 }  // namespace

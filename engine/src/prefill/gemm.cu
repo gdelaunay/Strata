@@ -2203,29 +2203,32 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 }
 #endif
 
+bool Gemm::dense_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    int64_t ldx, bool same) {
+    const bool repacked = ggml_type == 8 && strata::kernels::native_q8_0_is_inplace(W_blocks);   // STRATA_Q8_INPLACE: no longer GGUF blocks
+    if (side_scratch_ || repacked || !dense_i8_rdna2_takes(ggml_type, T, N, K)) return false;
+    const int64_t rows = std::min(T, dense_i8_rdna2_tokens((size_t) scratch_elems_ * 2, K));
+    if (rows <= 0) return false;
+    const int64_t lx = ldx > 0 ? ldx : K, ly = ldy > 0 ? ldy : N;
+    const bool half = N == keep_f16_cols;
+    for (int64_t t = 0; t < T; t += rows) {
+        const int64_t n = std::min(rows, T - t);
+        if (!same) dense_i8_rdna2_quantize(X + t * lx, lx, scratch_, n, K, stream_, x_bf16);
+        dense_i8_rdna2_product(scratch_, ggml_type, W_blocks, Y + t * ly, n, N, K, ly, half, stream_);
+    }
+    i8_x_ = rows == T ? X : nullptr;
+    i8_t_ = T;
+    i8_k_ = K;
+    if (half) kept_f16 = true;
+    return true;
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
     const bool same = same_x && i8_x_ == X && i8_t_ == T && i8_k_ == K;
     same_x = false;
     i8_x_ = nullptr;
-    // STRATA_PF_DENSE_I8=1 (off by default): the weight's own blocks times the decode path's q8_1 activations, on RDNA2.  The
-    // activations go to the scratch the FP16 weight would take, as many tokens at a time as it holds.
-    const bool repacked = ggml_type == 8 && strata::kernels::native_q8_0_is_inplace(W_blocks);   // STRATA_Q8_INPLACE: no longer GGUF blocks
-    if (dense_i8_rdna2_on() && beta == 0.0f && !side_scratch_ && !repacked && dense_i8_rdna2_takes(ggml_type, T, N, K)) {
-        const int64_t rows = std::min(T, dense_i8_rdna2_tokens((size_t) scratch_elems_ * 2, K));
-        if (rows > 0) {
-            const int64_t lx = ldx > 0 ? ldx : K, ly = ldy > 0 ? ldy : N;
-            const bool half = N == keep_f16_cols;
-            for (int64_t t = 0; t < T; t += rows) {
-                const int64_t n = std::min(rows, T - t);
-                if (!same) dense_i8_rdna2_quantize(X + t * lx, lx, scratch_, n, K, stream_);
-                dense_i8_rdna2_product(scratch_, ggml_type, W_blocks, Y + t * ly, n, N, K, ly, half, stream_);
-            }
-            if (rows == T) { i8_x_ = X; i8_t_ = T; i8_k_ = K; }
-            if (half) kept_f16 = true;
-            return;
-        }
-    }
+    if (dense_i8_rdna2_level() > 0 && beta == 0.0f && dense_i8(X, false, ggml_type, W_blocks, Y, T, N, K, ldy, ldx, same)) return;
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

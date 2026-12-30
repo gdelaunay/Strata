@@ -3,6 +3,8 @@
 #include <fstream>
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/prefill/dense_i8_rdna2.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
 #include "../backends/cuda/dense.hpp"
 #include "../backends/cuda/schedule_scope.hpp"
@@ -4985,9 +4987,21 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+// STRATA_PF_DENSE_I8=2: the hyper-connections' down and up are in VRAM as Q8_0 only, and the INT8 kernels take both
+bool hc_i8_takes(const core::WeightRef* down, const core::WeightRef* up, int64_t T) {
+    const auto takes = [&](const core::WeightRef* w) {
+        return !w->data && w->hc_q8 && w->q8_scale == nullptr && dense_i8_rdna2_takes(8, T, w->ne1, w->ne0) && !strata::kernels::native_q8_0_is_inplace(w->hc_q8);
+    };
+    return dense_i8_rdna2_level() >= 2 && !strata::kernels::fused_gr_hc_soa128_enabled() && takes(down) && takes(up);
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
+    if (w->hc_q8 && !w->data) {   // STRATA_PF_DENSE_I8=2: the caller left the Q8_0 rows as they are (hc_i8_takes)
+        if (gm.dense_i8(X, !gm.f16_io() && !x_f16, 8, w->hc_q8, Y, T, w->ne1, w->ne0, ldy, ldx)) return true;
+        err = "prefill: STRATA_PF_DENSE_I8=2 does not take " + name;
+        return false;
+    }
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     strata::core::PerDeviceScratch<uint16_t>::Lease hc_lease;
@@ -6667,8 +6681,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
+                // (STRATA_PF_DENSE_I8=2: bf16_proj reads them as Q8_0)
                 core::WeightRef wd_q8, wu_q8;
-                if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                const bool hc_i8 = ldx == D && !gr_unfused() && !use_r16 && !m.xn16_lo && !m.lo16_lo && hc_i8_takes(wd, wu, T);
+                if (!hc_i8 && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
                     wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);

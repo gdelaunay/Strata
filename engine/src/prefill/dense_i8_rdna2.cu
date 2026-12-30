@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "../kernels/cuda/rdna2_mem.cuh"
+#include "../kernels/cuda/rdna2_share.cuh"
 #include "../kernels/cuda/s26_tsum.cuh"
 
 #if (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)) || (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60))
@@ -44,22 +45,6 @@ constexpr uint32_t XGROUP = GROUP * (STEP + 16), XSTEP = GROUPS * XGROUP;
 __host__ __device__ constexpr int block_bytes(int fmt) { return fmt == Q8_0 ? 8 * 34 : fmt == Q4K ? 144 : fmt == Q5K ? 176 : fmt == Q6K ? 210 : 136; }   // 256 weights
 __host__ __device__ constexpr bool has_min(int fmt) { return fmt == Q4K || fmt == Q5K; }
 
-// --- a register whose lanes 0..15 (and 16..31) hold 16 values: value K for every lane, inside the instruction ---
-template <int K> __device__ __forceinline__ void dot_share(int& a, int x, int w) {
-#if defined(__HIPCC__)
-    asm("v_dot4c_i32_i8_dpp %0, %1, %2 row_share:%3 row_mask:0xf bank_mask:0xf" : "+v"(a) : "v"(x), "v"(w), "n"(K));
-#else
-    a = STRATA_DP4A(__shfl_sync(0xffffffffu, x, (threadIdx.x & 16) + K), w, a);
-#endif
-}
-template <int K> __device__ __forceinline__ void fma_share(float& a, float x, float w) {
-#if defined(__HIPCC__)
-    asm("v_fmac_f32_dpp %0, %1, %2 row_share:%3 row_mask:0xf bank_mask:0xf" : "+v"(a) : "v"(x), "v"(w), "n"(K));
-#else
-    a = fmaf(__shfl_sync(0xffffffffu, x, (threadIdx.x & 16) + K), w, a);
-#endif
-}
-
 __device__ __forceinline__ uint32_t bfi(uint32_t mask, uint32_t a, uint32_t b) { return (a & mask) | (b & ~mask); }
 __device__ __forceinline__ uint32_t ror(uint32_t v, uint32_t s) {
 #if defined(__HIPCC__)
@@ -68,30 +53,7 @@ __device__ __forceinline__ uint32_t ror(uint32_t v, uint32_t s) {
     return (v >> (s & 31)) | (v << ((32 - s) & 31));
 #endif
 }
-__device__ __forceinline__ int i24(int v) { return (int) ((uint32_t) v << 8) >> 8; }   // a 24-bit multiply takes one cycle, a 32-bit one four
 __device__ __forceinline__ float half_at(uint32_t v, int hi) { return __half2float(__ushort_as_half((unsigned short) (hi ? v >> 16 : v & 0xffffu))); }
-__device__ __forceinline__ void iq4_grid(uint32_t q, int& low, int& high) {   // the values of a word's low and high nibbles
-    constexpr uint32_t T0 = 0xBFAD9881u, T1 = 0xF6EADDCFu, T2 = 0x26190D01u, T3 = 0x71594535u;
-    int r[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-#if defined(__HIPCC__)
-        const uint32_t s = (i ? q >> 4 : q) & 0x07070707u;
-        r[i] = (int) __builtin_amdgcn_perm(__builtin_amdgcn_perm(T3, T2, s), __builtin_amdgcn_perm(T1, T0, s),
-                                           ((q >> (4 * i + 1)) & 0x04040404u) | 0x03020100u);
-#else
-        uint32_t v = 0;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint32_t n = (q >> (8 * b + 4 * i)) & 15u, t = n < 8 ? (n < 4 ? T0 : T1) : (n < 12 ? T2 : T3);
-            v |= ((t >> (8 * (n & 3))) & 0xffu) << (8 * b);
-        }
-        r[i] = (int) v;
-#endif
-    }
-    low = r[0];
-    high = r[1];
-}
 
 // 64 weights of the lane's row: signed bytes, and what multiplies each q8_1 block's d * dot and d * sum
 struct Weights {
@@ -237,6 +199,7 @@ __global__ void __launch_bounds__(32) dense_i8_kernel(const uint8_t* __restrict_
 }
 
 // a wave takes two steps of one token: 8 lanes a q8_1 block, 4 values a lane
+template <bool BF16>
 __global__ void __launch_bounds__(256) dense_i8_quantize_kernel(const uint16_t* __restrict__ X, uint8_t* __restrict__ image, int64_t ldx, int steps) {
     using strata::kernels::s26ts::xmov;
     const int64_t wave = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -247,7 +210,7 @@ __global__ void __launch_bounds__(256) dense_i8_quantize_kernel(const uint16_t* 
     const uint16_t* src = X + (size_t) t * ldx + s0 * STEP + 4 * lane;
     float v[4], amax = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) { v[k] = __half2float(__ushort_as_half(src[k])); amax = fmaxf(amax, fabsf(v[k])); }
+    for (int k = 0; k < 4; ++k) { v[k] = BF16 ? __uint_as_float((uint32_t) src[k] << 16) : __half2float(__ushort_as_half(src[k])); amax = fmaxf(amax, fabsf(v[k])); }
     amax = fmaxf(amax, xmov<4>(amax));
     amax = fmaxf(amax, xmov<2>(amax));
     amax = fmaxf(amax, xmov<1>(amax));
@@ -287,17 +250,20 @@ void check(const char* what) {
 
 }  // namespace
 
-bool dense_i8_rdna2_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_DENSE_I8"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+int dense_i8_rdna2_level() {
+    static const int level = [] { const char* v = std::getenv("STRATA_PF_DENSE_I8"); return v != nullptr ? std::atoi(v) : 0; }();
+    return level;
 }
 bool dense_i8_rdna2_takes(int type, int64_t T, int64_t N, int64_t K) {
     return (type == Q8_0 || type == Q4K || type == Q5K || type == Q6K || type == IQ4XS) && T >= TOKENS && N > 0 && N % 32 == 0 && K > 0 && K % 256 == 0;
 }
 int64_t dense_i8_rdna2_tokens(size_t bytes, int64_t K) { return (int64_t) (bytes / ((size_t) (K / STEP) * XSTEP)) * TOKENS; }
-void dense_i8_rdna2_quantize(const uint16_t* X, int64_t ldx, void* image, int64_t T, int64_t K, void* stream) {
+void dense_i8_rdna2_quantize(const uint16_t* X, int64_t ldx, void* image, int64_t T, int64_t K, void* stream, bool bf16) {
     const int steps = (int) (K / STEP);
-    dense_i8_quantize_kernel<<<dim3((unsigned) ((steps / 2 + 7) / 8), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(X, static_cast<uint8_t*>(image), ldx, steps);
+    const dim3 grid((unsigned) ((steps / 2 + 7) / 8), (unsigned) T);
+    auto* out = static_cast<uint8_t*>(image);
+    if (bf16) dense_i8_quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(X, out, ldx, steps);
+    else dense_i8_quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(X, out, ldx, steps);
     check("quantize");
 }
 void dense_i8_rdna2_product(const void* image, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, bool half_out,
@@ -314,10 +280,10 @@ void dense_i8_rdna2_product(const void* image, int type, const void* W, float* Y
     check("product");
 }
 #else
-bool dense_i8_rdna2_on() { return false; }
+int dense_i8_rdna2_level() { return 0; }
 bool dense_i8_rdna2_takes(int, int64_t, int64_t, int64_t) { return false; }
 int64_t dense_i8_rdna2_tokens(size_t, int64_t) { return 0; }
-void dense_i8_rdna2_quantize(const uint16_t*, int64_t, void*, int64_t, int64_t, void*) {}
+void dense_i8_rdna2_quantize(const uint16_t*, int64_t, void*, int64_t, int64_t, void*, bool) {}
 void dense_i8_rdna2_product(const void*, int, const void*, float*, int64_t, int64_t, int64_t, int64_t, bool, void*) {}
 #endif
 
