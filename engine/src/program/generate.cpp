@@ -18151,6 +18151,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        // STRATA_HEAD_PLANES: once the drafter has copied its rows, and before a window is captured
+        if (use_mtp && !prefill_head_alias_bound && !use_df2 && mtp.owns_draft_head()) (void) (last_st ? last_st->head : native_head).to_planes();
         // the slots' drafts keep the verifier at kVerifyNarrowT rows (batch_max_t): a wider --lookup-max-t ended the server on its first wide window
         if (ver.max_t() < o.spec) {
             std::fprintf(stderr, "strata serve: the batch slots' drafts keep the windows at %d tokens (%d asked for: --spec or --lookup-max-t)\n", ver.max_t(), o.spec);

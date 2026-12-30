@@ -6,6 +6,7 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/head_planes.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
@@ -99,6 +100,8 @@ void NativeHead::unload() {
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
+        if (planes_scratch_) cudaFree(planes_scratch_);
+        if (planes_k_) cudaFreeHost(planes_k_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
         else if (weights_) cudaFree(weights_);
         (void) cudaGetLastError();
@@ -110,6 +113,8 @@ void NativeHead::unload() {
         else if (weights_) cudaFree(weights_);
     }
     scratch_ = nullptr;
+    planes_scratch_ = nullptr;
+    planes_k_ = planes_k_dev_ = nullptr;
     weights_ = nullptr;
     host_ = nullptr;
     peer_device_ = -1;
@@ -353,6 +358,37 @@ bool NativeHead::to_host(std::string& err) {
     return true;
 }
 
+bool NativeHead::to_planes() {
+    const char* v = std::getenv("STRATA_HEAD_PLANES");
+    if (v == nullptr || std::atoi(v) == 0 || planes()) return planes();
+    const auto no = [](const char* why) { std::fprintf(stderr, "strata: STRATA_HEAD_PLANES=1 is not used: %s\n", why); return false; };
+    if (!loaded() || host_ != nullptr || is_split()) return no("the head is not whole in one card's memory");
+    if (bitplane_ != nullptr || strata::kernels::native_q6_k_packed_enabled()) return no("the head already has another layout");
+    if (!strata::kernels::head_planes_supported(type_, n_in_, n_out_)) return no("it needs a Q6_K head of 2048 columns");
+    ScopedDev on(device_);
+    void *scratch = nullptr, *k = nullptr, *k_dev = nullptr;
+    if (cudaMalloc(&scratch, strata::kernels::head_planes_scratch_bytes(n_out_)) != cudaSuccess || cudaMallocHost(&k, sizeof(int32_t)) != cudaSuccess ||
+        cudaHostGetDevicePointer(&k_dev, k, 0) != cudaSuccess || !strata::kernels::head_planes_pack(weights_, n_in_, n_out_, nullptr)) {
+        (void) cudaGetLastError();
+        if (scratch) cudaFree(scratch);
+        if (k) cudaFreeHost(k);
+        return no("no memory left on the card");
+    }
+    planes_scratch_ = scratch;
+    planes_k_ = static_cast<int32_t*>(k);
+    planes_k_dev_ = static_cast<int32_t*>(k_dev);
+    set_planes_k(64);
+    std::fprintf(stderr, "strata: STRATA_HEAD_PLANES=1: the output head is read in two passes, 54%% of its bytes and then the rows in reach of the best\n");
+    return true;
+}
+void NativeHead::set_planes_k(int k) const { *static_cast<volatile int32_t*>(planes_k_) = k; }
+void NativeHead::planes_top(const void* xq, float* logits, int T, void* stream) const {
+    strata::kernels::head_planes_top(weights_, xq, logits, n_in_, n_out_, T, planes_k_dev_, planes_scratch_, stream);
+}
+void NativeHead::planes_full(const void* xq, float* logits, int T, void* stream) const {
+    strata::kernels::head_planes_full(weights_, xq, logits, n_in_, n_out_, T, stream);
+}
+
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
     if (!loaded() || !mixed || !logits || !stream) {
         err = "native head requires loaded weights, device buffers and an explicit stream";
@@ -384,7 +420,8 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+            if (planes()) planes_full(scratch_, logits, 1, stream);
+            else strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
         }
     } catch (const std::exception& error) {
         err = std::string("native head launch: ") + error.what();

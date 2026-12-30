@@ -111,6 +111,8 @@ public:
     /// The drafter keeps the ownership: it outlives DFlash2 (the fallback), and the rows are never written after bind.
     struct DraftHeadView { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
     bool draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const;
+    /// bind copied the head's rows it drafts from: the drafter no longer reads the main head.
+    bool owns_draft_head() const { return owns_draft_head_ && dhead_ != nullptr; }
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }

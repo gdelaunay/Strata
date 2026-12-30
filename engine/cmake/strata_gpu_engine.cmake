@@ -110,6 +110,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/rdna2_mmvq.cu
+                          src/kernels/cuda/head_planes_rdna2.cu
                           src/kernels/cuda/gdn_proj_rdna2.cu
                           src/kernels/cuda/moe_front_rdna2.cu
                           src/kernels/cuda/megakernel_gdn.cu
@@ -598,6 +599,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(rdna2_mmvq_bench EXCLUDE_FROM_ALL src/kernels/rdna2_mmvq_bench.cpp)
   target_include_directories(rdna2_mmvq_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(rdna2_mmvq_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  # the output head in two passes (STRATA_HEAD_PLANES), against native_mmvq
+  add_executable(head_planes_bench EXCLUDE_FROM_ALL src/kernels/head_planes_bench.cpp)
+  target_include_directories(head_planes_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(head_planes_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
   target_include_directories(dflash2_gemm_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_gemm_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
