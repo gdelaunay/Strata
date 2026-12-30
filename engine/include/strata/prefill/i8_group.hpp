@@ -57,11 +57,12 @@ struct Group {
 /// `upload(host, bytes)` (true on success) to `rec_dev`; the rows' tokens are `src_dev` from the first row, their places in `dm` the identity
 /// `ids_identity` from there; H as q8_1 lives in the group's own rows of `gu_scratch` (`scratch_bytes_per_row` bytes a row).  `off` / `cnt` are the layer's
 /// first row and row count of every expert id, `order` its experts in launch order.  `x_q8_1`: the layer's tokens as the kernels' activation image.
-/// False when the record cannot be made (no rows, a scratch too small for them, the upload failed); `rows` / `experts` report the group.
+/// `half_out`: the rows go to `dm` as FP16, `dm_row_floats` halves a row (native_expert_i8_rdna2 only).  False when the record cannot be made (no rows, a scratch too small for them, the upload failed); `rows` / `experts` report the group.
 template <class Upload>
 bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int32_t* order, const int32_t* off, const int32_t* cnt, Upload&& upload,
          uint8_t* rec_dev, const int32_t* ids_identity, const int32_t* src_dev, const void* x_q8_1, float* gu_scratch, int64_t gu_row_floats,
-         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0) {
+         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0,
+         bool half_out = false) {
     const size_t a = g.j0 + (size_t) g.first, b = g.j0 + (size_t) g.n;
     const int ne = (int) (b - a);
     const int64_t r0 = off[(size_t) order[a]];
@@ -89,8 +90,9 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
     }
     if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float)) return false;
     if (strata::kernels::native_expert_i8_rdna2(L, (const unsigned long long*) rec_h, (const int32_t*) (rec_h + kRecStart), ne, ids_identity, src_dev + r0,
-                                                x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream))
+                                                x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats / (half_out ? 2 : 1), stream, half_out))
         return true;
+    if (half_out) return false;   // the caller asks for it only where native_expert_i8_rdna2_takes the layer
     if (!upload((const void*) rec_h, kRecBytes)) return false;
     strata::kernels::native_expert_i8(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                       ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream);

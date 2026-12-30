@@ -17,6 +17,7 @@ struct I8RArgs {
     const block_q8_1* x;
     block_q8_1* hq;
     float* out;
+    bool half_out;   // the down kernel to launch
     NativeExpertLayout L;
 };
 
@@ -201,16 +202,20 @@ __device__ __forceinline__ void i8r_hidden(float gate, float up, block_q8_1* b, 
     b->qs[lane] = i8_code(h, d_inv, amax);
     if (lane == 0) i8_put_scale(b, amax, d_inv);
 }
-template <bool GU, int NP, int... J>   // (constant indices: y stays in registers)
+template <bool GU, bool HALF, int NP, int... J>   // (constant indices: y stays in registers)
 __device__ __forceinline__ void i8r_finish(float (*y)[NP], int n, int e0, int first_row, int lane, const I8RArgs& a, std::integer_sequence<int, J...>) {
     ([&] {
         if (J >= n) return;
         if constexpr (GU) i8r_hidden(y[J][0], y[J][1], a.hq + (size_t) (e0 + J) * (size_t) (a.L.n_ff / 32) + first_row / 32, lane);
-        else a.out[(size_t) a.ent_dst[e0 + J] * (size_t) a.L.n_embd + first_row + lane] = y[J][0];
+        else {
+            const size_t at = (size_t) a.ent_dst[e0 + J] * (size_t) a.L.n_embd + first_row + lane;
+            if constexpr (HALF) reinterpret_cast<__half*>(a.out)[at] = __float2half(fminf(fmaxf(y[J][0], -65504.0f), 65504.0f));
+            else a.out[at] = y[J][0];
+        }
     }(), ...);
 }
 
-template <int T, bool GU, int TILE>
+template <int T, bool GU, int TILE, bool HALF = false>   // HALF: out holds FP16 values, a row's n_embd of them packed
 __global__ void __launch_bounds__(32) i8r_kernel(const I8RArgs a) {
     using namespace rdna2;
     constexpr int NP = GU ? 2 : 1;
@@ -255,13 +260,16 @@ __global__ void __launch_bounds__(32) i8r_kernel(const I8RArgs a) {
         i8r_step<T, NP>(y, W, uniform(acts + (size_t) s * 72), row, lane_off, scale_off, groups, std::make_integer_sequence<int, TILE / I8R_GROUP>{});
     }
 
-    i8r_finish<GU>(y, n, e0, first_row, lane, a, std::make_integer_sequence<int, TILE>{});
+    i8r_finish<GU, HALF>(y, n, e0, first_row, lane, a, std::make_integer_sequence<int, TILE>{});
 }
 
 template <int T, bool GU, int TILE>
 void i8r_launch(const I8RArgs& a, int tiles, cudaStream_t s) {
     const dim3 grid((unsigned) ((GU ? a.L.n_ff : a.L.n_embd) / 32), (unsigned) tiles);   // rows first: a tile's activations stay in the L2
-    i8r_kernel<T, GU, TILE><<<grid, 32, 0, s>>>(a);
+    if constexpr (!GU) {
+        if (a.half_out) i8r_kernel<T, GU, TILE, true><<<grid, 32, 0, s>>>(a);
+        else i8r_kernel<T, GU, TILE><<<grid, 32, 0, s>>>(a);
+    } else i8r_kernel<T, GU, TILE><<<grid, 32, 0, s>>>(a);
     i8_note_launch(GU, TILE, 0);
 }
 template <bool GU, int TILE>

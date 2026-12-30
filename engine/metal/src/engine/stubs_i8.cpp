@@ -38,5 +38,6 @@ void native_expert_i8(const NativeExpertLayout&, const unsigned long long*, cons
     strata::metal_engine::missing("strata::kernels::native_expert_i8");
 }
 bool native_expert_i8_rdna2(const NativeExpertLayout&, const unsigned long long*, const int32_t*, int, const int32_t*, const int32_t*, const void*, void*,
-                            float*, void*) { return false; }
+                            float*, void*, bool) { return false; }
+bool native_expert_i8_rdna2_takes(const NativeExpertLayout&) { return false; }
 }  // namespace strata::kernels

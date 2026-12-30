@@ -202,10 +202,10 @@ struct Setup {
         ck(cudaStreamSynchronize(s), "plan_sizes h2d");
         return ng;
     }
-    std::vector<float> result(bool i8, int junk, cudaStream_t s) {
+    std::vector<float> result(bool i8, int junk, cudaStream_t s, bool half_out = false) {
         ck(cudaMemsetAsync(out, 0xFF, out_floats * 4, s), "memset");   // (on the same stream: a legacy-stream cudaMemset is not ordered against a non-blocking stream)
         ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
-        if (i8 && k::native_expert_i8_rdna2(L, ptr_h.data(), start_h.data(), (int) ptr_h.size(), dst, tok, xq8, scr, out, s)) {}
+        if (i8 && k::native_expert_i8_rdna2(L, ptr_h.data(), start_h.data(), (int) ptr_h.size(), dst, tok, xq8, scr, out, s, half_out)) {}
         else if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
         else k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, 0);
         ck(cudaStreamSynchronize(s), "sync");
@@ -549,6 +549,8 @@ int check_rdna2(int repeats, cudaStream_t s, std::mt19937& rng) {
     for (const auto& pr : pairs) {
         Setup S(pr.first, pr.second, 2048, 512, 40, 8, 12, rng, s);
         double worst = 0;
+        float top = 0;
+        size_t clamped = 0;
         int bad = 0;
         for (const auto& sizes : plans) {
             S.plan_sizes(sizes, 9, rng, s);
@@ -573,10 +575,25 @@ int check_rdna2(int repeats, cudaStream_t s, std::mt19937& rng) {
                 }
                 const double rel = r2 > 0 ? std::sqrt(e2 / r2) : 0;
                 worst = std::max(worst, rel);
+                const auto h = S.result(true, 0x00, s, true);   // the FP16 rows: these, rounded
+                const auto* hv = reinterpret_cast<const uint16_t*>(h.data());
+                size_t off = 0;
+                for (size_t i = 0; i < 2 * a.size(); ++i) {
+                    uint32_t ua = 0xFFFFFFFFu;
+                    if (i < a.size()) std::memcpy(&ua, &a[i], 4);
+                    if (ua == 0xFFFFFFFFu) { off += hv[i] != 0xFFFFu; continue; }
+                    const int e = (hv[i] >> 10) & 31, m = hv[i] & 1023;
+                    const float v = (hv[i] >> 15 ? -1.0f : 1.0f) * (e ? std::ldexp((float) (m | 1024), e - 25) : std::ldexp((float) m, -24));
+                    const float want = std::min(std::max(a[i], -65504.0f), 65504.0f);   // the kernel saturates: no infinity goes to the sum of the experts
+                    top = std::max(top, std::fabs(a[i]));
+                    clamped += want != a[i];
+                    off += e == 31 || !(std::fabs(v - want) <= std::max(std::fabs(want) * 0.000489f, 3.0e-8f));
+                }
+                if (off) { std::printf("  mode %s, %zu groups: %zu wrong FP16 values  FAIL\n", mode, sizes.size(), off); ++bad; }
                 if (wrong || rel > 2e-4) { std::printf("  mode %s, %zu groups: %zu wrong values, relative RMS %.3e  FAIL\n", mode, sizes.size(), wrong, rel); ++bad; }
             }
         }
-        std::printf("%-8s/%-7s %s (worst relative RMS %.3e)\n", name_of(pr.first), name_of(pr.second), bad ? "FAIL" : "ok", worst);
+        std::printf("%-8s/%-7s %s (worst relative RMS %.3e; largest output %.3g, %zu saturated in FP16)\n", name_of(pr.first), name_of(pr.second), bad ? "FAIL" : "ok", worst, top, clamped);
         g_fail += bad;
     }
     if (repeats > 0) {   // one launch pair of the prompt path: 16 experts, 2048 entries of 4096 tokens, spread as a routed chunk's are

@@ -1118,7 +1118,13 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
     static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return v;
 }
-// STRATA_PF_DM16 (gfx11 + CUDA sm_80+): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
+// STRATA_PF_SHARED_LATE=1 (off by default): on the chunks that stream every expert, the shared expert is queued after the routed ids'
+// readback, so it runs while the host groups them instead of before
+inline bool pf_shared_late() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_SHARED_LATE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// STRATA_PF_DM16 (gfx11 + CUDA sm_80+; gfx103x with STRATA_PF_EXPERT_RDNA2): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
 #ifdef STRATA_RTX30_CUDA
 // Note: on sm_86 RTX 3090, DM16 regressed fused MoE gate/up by +174 ms at 32K (1247 -> 1421 ms) with combine already fused into hc_write, so keep off by default on sm_86.
 #endif  // STRATA_RTX30_CUDA
@@ -7845,7 +7851,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
-                    const bool defer_shared = !stream_all && stream_ahead_enabled();
+                    // STRATA_PF_SHARED_LATE=1: on the chunks that stream every expert too, unless the layer's experts are grouped on the GPU
+                    bool defer_shared = stream_ahead_enabled() && (!stream_all || pf_shared_late());
                     if (!defer_shared && !shared_expert()) return false;
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -7906,6 +7913,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (int) fused::native_supported(mmq_gt, mmq_dt), (int) fused_l, (long long) T, (long long) stream_all_min(), (long long) m.ring, (int) (m.src != nullptr));
                     }
 #endif
+                    if (stream_all && defer_shared && fused_l) {
+                        defer_shared = false;
+                        if (!shared_expert()) return false;
+                    }
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     bool fz_staged_l = false;   // P4-SMALL: this staged chunk's groups ran on the fused kernels (GU / H hold their tables and int8 rows)
                     if (m.group_cap > 0 && (fused_l || !use_mmq)) {   // GU / H / Hq are one group's size
@@ -8840,6 +8851,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (i8_l) c.groups_i8 += i8_groups;
                             }
                         }
+                        // STRATA_PF_DM16 with STRATA_PF_EXPERT_RDNA2: every row of the layer comes from those kernels
+                        dm16_used = pf_dm16() && i8_l && !i8_few && rows_cpu == 0 && order_peer.empty() && !peer_now && strata::kernels::native_expert_i8_rdna2_takes(i8_L) &&
+                                    ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
                         if (m.i8_slim && (int64_t) T > kSlimTokens && !(i8_l && !i8_few) && !order.empty()) {
                             err = "prefill: STRATA_PF_I8_SLIM: layer " + std::to_string((long long) l) + " left the int8 kernels at a chunk of " +
                                   std::to_string((long long) T) + " tokens";
@@ -9712,7 +9726,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                  // "gemm gate/up" 2,753 ms at 2,047 tokens against MMQ's 1,201 ms; MMQ uploads nothing per group).  Same bytes.
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
                                                                  m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, gu_row, m.Dm, N, m.cs, &i8_nr, &i8_ne,
-                                                                 i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float))) {
+                                                                 i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float), dm16_used)) {
                                     std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
                                     std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
                                 }

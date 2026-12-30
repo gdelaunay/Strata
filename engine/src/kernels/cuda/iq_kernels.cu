@@ -9002,15 +9002,19 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     check("native_expert_i8/down");
 }
 
-bool native_expert_i8_rdna2(const NativeExpertLayout& L, const unsigned long long* blobs, const int32_t* starts, int n_groups, const int32_t* ent_dst,
-                            const int32_t* ent_tok, const void* x_q8_1, void* scratch, float* out, void* stream) {
-    const int mode = i8_env_int("STRATA_PF_EXPERT_RDNA2", 0);
-    if (mode <= 0 || n_groups <= 0 || n_groups > kI8Rdna2Groups || !i8r_type(L.gu_type) || !i8r_type(L.d_type) || L.n_embd % 256 != 0 || L.n_ff % 256 != 0 ||
+bool native_expert_i8_rdna2_takes(const NativeExpertLayout& L) {
+    if (i8_env_int("STRATA_PF_EXPERT_RDNA2", 0) <= 0 || !i8r_type(L.gu_type) || !i8r_type(L.d_type) || L.n_embd % 256 != 0 || L.n_ff % 256 != 0 ||
         !native_expert_i8_supported(L)) return false;
 #if defined(__HIPCC__)
     if (!gfx_arch_is_gfx103x_i8(i8_device_gcn())) return false;
 #endif
-    I8RArgs a{{}, {}, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, (block_q8_1*) scratch, out, L};
+    return true;
+}
+bool native_expert_i8_rdna2(const NativeExpertLayout& L, const unsigned long long* blobs, const int32_t* starts, int n_groups, const int32_t* ent_dst,
+                            const int32_t* ent_tok, const void* x_q8_1, void* scratch, float* out, void* stream, bool half_out) {
+    if (n_groups <= 0 || n_groups > kI8Rdna2Groups || !native_expert_i8_rdna2_takes(L)) return false;
+    const int mode = i8_env_int("STRATA_PF_EXPERT_RDNA2", 0);
+    I8RArgs a{{}, {}, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, (block_q8_1*) scratch, out, half_out, L};
     std::copy(blobs, blobs + n_groups, a.blob);
     std::copy(starts, starts + n_groups + 1, a.start);
     const auto tiles = [&](int size) {
