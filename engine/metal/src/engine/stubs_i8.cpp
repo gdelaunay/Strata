@@ -5,6 +5,7 @@
 //   native_expert_i8_few_rows_limit                        0: no few-rows route without the kernels
 //   native_expert_i8_floor_gated                           false: no P100 class rule without the kernels
 //   native_expert_i8_scratch_bytes                         the size formula of iq_kernels.cu (keep in step)
+//   native_expert_i8_rdna2                                 false: not taken
 //   native_expert_i8                                       stops the engine with its name, like stubs.cpp, if it is ever reached
 
 #include <cstddef>
@@ -36,4 +37,6 @@ void native_expert_i8(const NativeExpertLayout&, const unsigned long long*, cons
                       const void*, void*, float*, void*) {
     strata::metal_engine::missing("strata::kernels::native_expert_i8");
 }
+bool native_expert_i8_rdna2(const NativeExpertLayout&, const unsigned long long*, const int32_t*, int, const int32_t*, const int32_t*, const void*, void*,
+                            float*, void*) { return false; }
 }  // namespace strata::kernels

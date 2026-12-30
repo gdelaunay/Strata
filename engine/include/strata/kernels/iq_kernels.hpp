@@ -142,6 +142,12 @@ int native_expert_i8_probe_launch(size_t bytes) noexcept;
 /// Bytes of scratch `native_expert_i8` needs (it is smaller than native_expert_scratch_bytes: H goes out as q8_1 blocks only): `cap_entries`
 /// entries, at most `cap_groups` groups, `n_ff` features.
 size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff);
+/// STRATA_PF_EXPERT_RDNA2 (off by default; 1: tiles of 64 entries, 2: gate and up by 32): `native_expert_i8` on wave32 RDNA2 cards, by kernels that keep a
+/// tile in registers (src/kernels/cuda/i8_expert_rdna2.cuh).  `blobs` and `starts` (n_groups and n_groups + 1 values) are HOST tables: they go in the launches'
+/// arguments.  The other arguments and the scratch are native_expert_i8's.  False: not taken, nothing launched.
+constexpr int kI8Rdna2Groups = 16;
+bool native_expert_i8_rdna2(const NativeExpertLayout& L, const unsigned long long* blobs, const int32_t* starts, int n_groups, const int32_t* ent_dst,
+                            const int32_t* ent_tok, const void* x_q8_1, void* scratch, float* out, void* stream);
 /// The activation image `native_expert_i8` reads (its `x_q8_1` argument): `n_rows` x `n_cols` floats as blocks of 32 values {float d; int8 q[32]} (36 bytes), MMQ's numbers
 /// (d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale in FP32).  NOT the q8_1 block of the other kernels (half2 ds); `n_cols` a multiple of 32.
 void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);

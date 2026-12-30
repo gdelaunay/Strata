@@ -39,6 +39,8 @@
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
 #include "s26_tsum.cuh"
+#include "rdna2_mem.cuh"
+#include "rdna2_share.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8712,6 +8714,7 @@ void native_expert_set_mode(int mode, int phase) {
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
+#include "i8_expert_rdna2.cuh"   // STRATA_PF_EXPERT_RDNA2: the same products, a wave a tile
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
@@ -8997,6 +9000,32 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
+}
+
+bool native_expert_i8_rdna2(const NativeExpertLayout& L, const unsigned long long* blobs, const int32_t* starts, int n_groups, const int32_t* ent_dst,
+                            const int32_t* ent_tok, const void* x_q8_1, void* scratch, float* out, void* stream) {
+    const int mode = i8_env_int("STRATA_PF_EXPERT_RDNA2", 0);
+    if (mode <= 0 || n_groups <= 0 || n_groups > kI8Rdna2Groups || !i8r_type(L.gu_type) || !i8r_type(L.d_type) || L.n_embd % 256 != 0 || L.n_ff % 256 != 0 ||
+        !native_expert_i8_supported(L)) return false;
+#if defined(__HIPCC__)
+    if (!gfx_arch_is_gfx103x_i8(i8_device_gcn())) return false;
+#endif
+    I8RArgs a{{}, {}, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, (block_q8_1*) scratch, out, L};
+    std::copy(blobs, blobs + n_groups, a.blob);
+    std::copy(starts, starts + n_groups + 1, a.start);
+    const auto tiles = [&](int size) {
+        int n = 0;
+        for (int g = 0; g < n_groups; ++g) n += (starts[g + 1] - starts[g] + size - 1) / size;
+        return n;
+    };
+    cudaStream_t s = (cudaStream_t) stream;
+    if (tiles(64) == 0) return true;
+    if (mode == 2) i8r_launch<true, 32>(L.gu_type, a, tiles(32), s);
+    else i8r_launch<true, 64>(L.gu_type, a, tiles(64), s);
+    check("native_expert_i8_rdna2/gu");
+    i8r_launch<false, 64>(L.d_type, a, tiles(64), s);
+    check("native_expert_i8_rdna2/down");
+    return true;
 }
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }

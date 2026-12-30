@@ -68,7 +68,7 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
     const int64_t nr = (int64_t) off[(size_t) order[b - 1]] + cnt[(size_t) order[b - 1]] - r0;
     if (rows) *rows = nr;
     if (experts) *experts = ne;
-    uint8_t rec_h[kRecBytes] = {};
+    alignas(8) uint8_t rec_h[kRecBytes] = {};
     for (int i = 0; i < ne; ++i) {
         const unsigned long long p = (unsigned long long) (uintptr_t) g.blob[g.first + i];
         std::memcpy(rec_h + 8 * (size_t) i, &p, 8);
@@ -87,9 +87,11 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
                                                ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) gu_scratch, dm + r0 * dm_row_floats, stream);
         return true;
     }
-    if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float) ||
-        !upload((const void*) rec_h, kRecBytes))
-        return false;
+    if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float)) return false;
+    if (strata::kernels::native_expert_i8_rdna2(L, (const unsigned long long*) rec_h, (const int32_t*) (rec_h + kRecStart), ne, ids_identity, src_dev + r0,
+                                                x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream))
+        return true;
+    if (!upload((const void*) rec_h, kRecBytes)) return false;
     strata::kernels::native_expert_i8(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                       ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream);
     return true;

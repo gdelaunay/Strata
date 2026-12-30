@@ -4,6 +4,7 @@
 //     build/native_i8_parity              the checks (a ctest)
 //     STRATA_EXPERT_I8=1 STRATA_EXPERT_I8_KQUANTS=1 build/native_i8_parity --q3k
 //     build/native_i8_parity --q3k-off    require rejection in both roles
+//     build/native_i8_parity --rdna2 [repeats]   STRATA_PF_EXPERT_RDNA2 against the default kernels: outputs, then (repeats > 0) times
 //
 // Both paths compute the same quantized dot (int8 weights x q8_1 activations, the formats' own scales): they differ only where the grouped
 // kernels truncate an integer division inside the dot (IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS: `/ 8`, `/ 4`, `/ 2`) and in the order of the float
@@ -126,7 +127,8 @@ struct Setup {
     unsigned long long* ptr;
     int32_t *start, *n, *dst, *tok;
     int active_lo = 0, active_hi = 0;
-    std::vector<int32_t> dst_h;
+    std::vector<int32_t> dst_h, start_h;
+    std::vector<unsigned long long> ptr_h;
 
     Setup(int gu, int dt, int64_t H, int64_t FF, int tokens, int k_per_token, int blobs_n, std::mt19937& rng, cudaStream_t s) {
         L = k::native_expert_layout(gu, dt, H, FF);
@@ -189,6 +191,8 @@ struct Setup {
         std::iota(ds.begin(), ds.end(), 0);
         std::shuffle(ds.begin(), ds.end(), rng);   // scattered rows of `out`
         dst_h = ds;
+        start_h = st;
+        ptr_h = p;
         for (int e = 0; e < cap; ++e) tk_v.push_back(tk(rng));
         if (ng) ck(cudaMemcpyAsync(ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
         ck(cudaMemcpyAsync(start, st.data(), st.size() * 4, cudaMemcpyHostToDevice, s), "start");
@@ -201,7 +205,8 @@ struct Setup {
     std::vector<float> result(bool i8, int junk, cudaStream_t s) {
         ck(cudaMemsetAsync(out, 0xFF, out_floats * 4, s), "memset");   // (on the same stream: a legacy-stream cudaMemset is not ordered against a non-blocking stream)
         ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
-        if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
+        if (i8 && k::native_expert_i8_rdna2(L, ptr_h.data(), start_h.data(), (int) ptr_h.size(), dst, tok, xq8, scr, out, s)) {}
+        else if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
         else k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, 0);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> o(out_floats);
@@ -535,6 +540,74 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     return g_fail ? 1 : 0;
 }
 
+// STRATA_PF_EXPERT_RDNA2 (i8_expert_rdna2.cuh) against the default tiles: the same operands and products, only the order of
+// the float factors differs, so a feature of H may round to the next int8 and nothing else.
+int check_rdna2(int repeats, cudaStream_t s, std::mt19937& rng) {
+    constexpr const char* flag = "STRATA_PF_EXPERT_RDNA2";
+    const std::vector<std::vector<int>> plans = {{}, {1, 0, 31, 32, 33}, {47, 48, 49, 0, 63, 64}, {130, 5}, {200, 5, 63, 0, 33}, {8, 9, 16, 17, 128, 129}};
+    const std::vector<std::pair<int, int>> pairs = {{16, 16}, {17, 17}, {18, 18}, {21, 21}, {22, 22}, {23, 23}, {29, 20}, {22, 18}, {21, 23}};
+    for (const auto& pr : pairs) {
+        Setup S(pr.first, pr.second, 2048, 512, 40, 8, 12, rng, s);
+        double worst = 0;
+        int bad = 0;
+        for (const auto& sizes : plans) {
+            S.plan_sizes(sizes, 9, rng, s);
+            set_env(flag, "0");
+            const auto ref = S.result(true, 0x00, s);
+            for (const char* mode : {"1", "2"}) {
+                set_env(flag, mode);
+                const auto a = S.result(true, 0x00, s), b = S.result(true, 0x7F, s);
+                const int tile = k::native_expert_i8_last_launch().tile;
+                if (tile != 64 && !sizes.empty()) { std::printf("  mode %s did not run (tile %d)  FAIL\n", mode, tile); ++bad; }
+                if (hash_bits(a) != hash_bits(b)) { std::printf("  mode %s: the bits changed between runs  FAIL\n", mode); ++bad; }
+                double e2 = 0, r2 = 0;
+                size_t wrong = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    uint32_t ua, ur;
+                    std::memcpy(&ua, &a[i], 4);
+                    std::memcpy(&ur, &ref[i], 4);
+                    if (ur == 0xFFFFFFFFu || ua == 0xFFFFFFFFu) { wrong += ua != ur; continue; }   // a row no entry maps to stays untouched
+                    if (!std::isfinite(a[i])) { ++wrong; continue; }
+                    e2 += ((double) a[i] - ref[i]) * ((double) a[i] - ref[i]);
+                    r2 += (double) ref[i] * ref[i];
+                }
+                const double rel = r2 > 0 ? std::sqrt(e2 / r2) : 0;
+                worst = std::max(worst, rel);
+                if (wrong || rel > 2e-4) { std::printf("  mode %s, %zu groups: %zu wrong values, relative RMS %.3e  FAIL\n", mode, sizes.size(), wrong, rel); ++bad; }
+            }
+        }
+        std::printf("%-8s/%-7s %s (worst relative RMS %.3e)\n", name_of(pr.first), name_of(pr.second), bad ? "FAIL" : "ok", worst);
+        g_fail += bad;
+    }
+    if (repeats > 0) {   // one launch pair of the prompt path: 16 experts, 2048 entries of 4096 tokens, spread as a routed chunk's are
+        const std::vector<int> sizes = {4, 370, 11, 276, 19, 218, 28, 176, 38, 144, 50, 118, 63, 97, 357, 79};
+        std::printf("ms a group of 16 experts, 2048 entries: default | tiles of 64 | gate and up by 32\n");
+        for (const auto& pr : pairs) {
+            Setup S(pr.first, pr.second, 2048, 512, 4096, 1, 16, rng, s);
+            S.plan_sizes(sizes, 0, rng, s);
+            std::printf("%-8s/%-7s", name_of(pr.first), name_of(pr.second));
+            for (const char* mode : {"0", "1", "2"}) {
+                set_env(flag, mode);
+                double best = 1e30;
+                for (int round = 0; round < 4; ++round) {
+                    ck(cudaStreamSynchronize(s), "sync");
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < repeats; ++i)
+                        if (!k::native_expert_i8_rdna2(S.L, S.ptr_h.data(), S.start_h.data(), 16, S.dst, S.tok, S.xq8, S.scr, S.out, s))
+                            k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, 16, 2048, S.xq8, S.scr, S.out, s);
+                    ck(cudaStreamSynchronize(s), "sync");
+                    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / repeats);
+                }
+                std::printf("  %8.3f", best);
+            }
+            std::printf("\n");
+        }
+    }
+    set_env(flag, "0");
+    std::printf("native_i8_parity --rdna2: %s\n", g_fail ? "FAILED" : "all ok");
+    return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -565,6 +638,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(20261112);
     if (argc > 1) {
+        if (!std::strcmp(argv[1], "--rdna2")) return check_rdna2(argc > 2 ? std::atoi(argv[2]) : 0, s, rng);
         if (!std::strcmp(argv[1], "--q3k")) return check_q3k(true, true, s, rng);
         if (!std::strcmp(argv[1], "--q3k-off")) return check_q3k(false, false, s, rng);
         if (!std::strcmp(argv[1], "--q3k-prompt-off")) return check_q3k(true, false, s, rng);
