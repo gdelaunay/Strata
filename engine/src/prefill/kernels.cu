@@ -6975,6 +6975,8 @@ void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst
 
 }  // namespace strata::prefill
 
+#include "hc_rdna2.cuh"
+
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 namespace strata::cuda_provider {
 __global__ void check_gr_projection(const unsigned* a,const unsigned* b,int n,unsigned* bad) {

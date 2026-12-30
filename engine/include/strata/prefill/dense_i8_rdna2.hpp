@@ -9,6 +9,7 @@ namespace strata::prefill {
 
 /// The flag, 0 on a build without the kernels.  Off by default: the prompt's activations are then rounded to INT8, as the
 /// decode path rounds them, instead of FP16.  2: the hyper-connections' down and up too, where STRATA_HC_Q8 keeps them as Q8_0 only.
+/// 3: with the write, the norm and the inject before them in one kernel, the up and the mix in another (gr_write_image, gr_upmix_i8).
 int dense_i8_rdna2_level();
 /// The formats (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0) and shapes covered.
 bool dense_i8_rdna2_takes(int ggml_type, int64_t T, int64_t N, int64_t K);

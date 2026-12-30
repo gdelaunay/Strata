@@ -19,6 +19,11 @@ template <int K> __device__ __forceinline__ uint32_t add_share(uint32_t x, uint3
     STRATA_SHARE_ASM("v_add_nc_u32_dpp", "=v"(r), x, v, K);
     return r;
 }
+template <int K> __device__ __forceinline__ float mul_share(float x, float w) {
+    float r;
+    STRATA_SHARE_ASM("v_mul_f32_dpp", "=v"(r), x, w, K);
+    return r;
+}
 #undef STRATA_SHARE_ASM
 // step P of four chains: the 16 weights qa against xa, qb against xb, each half of them its own sum.  A result is usable five
 // cycles later: interleaved in one statement, four waves (or fewer) still fill a SIMD.
@@ -41,6 +46,7 @@ template <int K> __device__ __forceinline__ int share(int x) {
 template <int K> __device__ __forceinline__ void dot_share(int& a, int x, int w) { a = STRATA_DP4A(share<K>(x), w, a); }
 template <int K> __device__ __forceinline__ void fma_share(float& a, float x, float w) { a = fmaf(__int_as_float(share<K>(__float_as_int(x))), w, a); }
 template <int K> __device__ __forceinline__ uint32_t add_share(uint32_t x, uint32_t v) { return (uint32_t) share<K>((int) x) + v; }
+template <int K> __device__ __forceinline__ float mul_share(float x, float w) { return __int_as_float(share<K>(__float_as_int(x))) * w; }
 template <int P> __device__ __forceinline__ void dot_share4(int (&a)[4], int xa, int xb, const int* qa, const int* qb) {
     dot_share<P>(a[0], xa, qa[P]);
     dot_share<8 + P>(a[1], xa, qa[8 + P]);

@@ -4994,6 +4994,11 @@ bool hc_i8_takes(const core::WeightRef* down, const core::WeightRef* up, int64_t
     };
     return dense_i8_rdna2_level() >= 2 && !strata::kernels::fused_gr_hc_soa128_enabled() && takes(down) && takes(up);
 }
+// STRATA_PF_DENSE_I8=3: with them, the write before the read makes their INT8 image and the inject (gr_write_image), and the up is the mix's (gr_upmix_i8)
+bool hc_image_takes(const core::WeightRef* down, const core::WeightRef* up, const core::WeightRef* inject, int64_t T) {
+    return dense_i8_rdna2_level() >= 3 && down && up && inject && hc_i8_takes(down, up, T) && gr_i8_takes(T) && inject->kind == core::WeightKind::Bf16InF32 &&
+           inject->data && inject->q8_scale == nullptr && inject->ne0 == D && inject->ne1 == HC;
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -6430,6 +6435,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool inj_ready = false;   // K9-C2: the previous half's write already computed this half's inj into inj_cur
         float* inj_cur = m.inj;
         float* inj_alt = m.inj_next;
+        bool image_ready = false;   // STRATA_PF_DENSE_I8=3: with `normed`, xn16 holds the INT8 image of the normed rows, and inj_cur this half's inject
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
         bool xn_fp8_ready = false;   // Fused xn_fp8 + xn_sf already written into aliased m.xn16 for next hc_down
         const size_t xn_fp8_sf_off = ((size_t) ((T + 15) & ~15ll) * (size_t) D + 255u) & ~(size_t) 255u;
@@ -6683,7 +6689,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 // (STRATA_PF_DENSE_I8=2: bf16_proj reads them as Q8_0)
                 core::WeightRef wd_q8, wu_q8;
-                const bool hc_i8 = ldx == D && !gr_unfused() && !use_r16 && !m.xn16_lo && !m.lo16_lo && hc_i8_takes(wd, wu, T);
+                const bool hc_plain = ldx == D && !gr_unfused() && !use_r16 && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16;
+                const bool hc_i8 = hc_plain && hc_i8_takes(wd, wu, T);
                 if (!hc_i8 && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
@@ -6692,6 +6699,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wd = &wd_q8; wu = &wu_q8;
                 }
                 pt.mark(kPfHc, cs);
+                bool image = normed && image_ready;
+                image_ready = false;
+                if (!normed && hc_plain && hc_image_takes(wd, wu, wi, T)) {
+                    gr_write_image(m.R, nullptr, inj_cur, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16, m.f16_io, T, m.cs);
+                    image = normed = true;
+                }
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                     inj_ready = false;
@@ -6762,7 +6775,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 if (!hdown_silu) {
-                    if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    if (image) dense_i8_rdna2_product(m.xn16, 8, wd->hc_q8, m.lo, T, LR, D, LR, false, m.cs);
+                    else if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6821,6 +6835,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
+                if (image) {
+                    dense_i8_rdna2_quantize(m.lo16, LR, m.gated, T, LR, m.cs, !m.f16_io);
+                    gr_upmix_i8(m.gated, wu->hc_q8, m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, m.f16_io, T, m.cs);
+                    upmixed = inj_ready = true;
+                }
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
@@ -6862,7 +6881,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.gemm.keep_f16_cols = 0;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-                if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
+                if (!hcd && !image && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
                     if (!bf16_proj(m.gemm, wi, m.xn16, inj_alt, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     std::vector<float> got((size_t) T * HC), ref((size_t) T * HC);
                     cudaMemcpyAsync(got.data(), inj_cur, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
@@ -10480,7 +10499,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                 }
-                if (wnn && cv_fused) {
+                bool image_next = false;
+                if (wnn && !cv_fused && !(half == 1 && moe_combine_deferred) && hc_plain) {
+                    const core::LayerView vn(*m.wt, nl);
+                    const std::string next = half == 0 ? "hc_ffn_" : "hc_attn_";
+                    const core::WeightRef* inject = vn.get((next + "inject.weight").c_str());
+                    image_next = hc_image_takes(vn.get((next + "down.weight").c_str()), vn.get((next + "up.weight").c_str()), inject, T);
+                    if (image_next) gr_write_image(m.R, m.bo, inj_cur, (const float*) wnn->data, (const uint16_t*) inject->data, EPS, m.grs, m.xn16, m.f16_io, T, m.cs);
+                }
+                if (image_next) {
+                    normed = image_ready = true;
+                } else if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
                     static int checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();

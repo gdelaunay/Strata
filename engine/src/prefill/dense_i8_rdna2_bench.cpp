@@ -1,7 +1,8 @@
 // src/prefill/dense_i8_rdna2_bench.cpp - STRATA_PF_DENSE_I8's kernels: every format and shape against native_mmvq (the decode
 // path's product on the same q8_1 blocks), then their time against Gemm::native's FP16 product.
 //
-// The hyper-connections' two (level 2 of the flag) are counted apart.
+// The hyper-connections' two (level 2 of the flag) are counted apart.  Level 3's kernels (gr_write_image, gr_upmix_i8) are held
+// to the bits of the steps they replace, their inject to 2e-5 of its row's rms, and timed against those steps.
 //
 //     dense_i8_rdna2_bench [tokens of the timing, default 4096; 0 = parity only] [device, default 0]
 //
@@ -9,6 +10,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/dense_i8_rdna2.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -157,6 +159,160 @@ int parity(cudaStream_t s) {
     return bad;
 }
 
+// --- level 3: a hyper-connection half, on the model's shapes
+constexpr int HN = 2048, HCC = 4, HD = HN * HCC, HLR = 256;
+constexpr float EPS = 1e-6f;
+template <class T> struct Dev {   // a device array
+    T* p; size_t n;
+    explicit Dev(size_t count, int fill = 0) : p(dev<T>(count)), n(count) { ck(cudaMemset(p, fill, n * sizeof(T)), "fill"); }
+    explicit Dev(const std::vector<T>& v) : p(dev<T>(v.size())), n(v.size()) { put(v); }
+    ~Dev() { cudaFree(p); }
+    Dev(const Dev&) = delete;
+    void put(const std::vector<T>& v) { ck(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice), "to device"); }
+    std::vector<T> get() const { std::vector<T> v(n); ck(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "to host"); return v; }
+};
+std::vector<float> noise(size_t n, float scale, std::mt19937& rng) {   // blocks of 32 of different scales
+    std::vector<float> v(n);
+    float e = 1;
+    for (size_t i = 0; i < n; ++i) {
+        if (i % 32 == 0) e = scale * std::ldexp(1.0f, (int) (rng() % 7) - 3) * (rng() % 41 != 0);
+        v[i] = e * ((float) (rng() % 65536) / 32768.0f - 1.0f);
+    }
+    return v;
+}
+struct Half {   // what a half reads
+    std::vector<float> R, bo, inj, w;
+    std::vector<uint16_t> wi, lo16;
+    std::vector<uint8_t> up;
+    Half(int T, bool f16, std::mt19937& rng) : R(noise((size_t) T * HD, 4, rng)), bo(noise((size_t) T * HN, 1, rng)), inj(noise((size_t) T * HCC, 4, rng)), w(noise(HD, 1, rng)),
+        wi(HD * HCC), lo16((size_t) T * HLR), up(weights({"", 8, HLR, HD, 0, {-1, -1}, {0, 0}, false}, HD, rng)) {
+        const auto top = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) (u >> 16); };
+        for (auto& v : w) v += 1.0f;
+        const auto a = noise(wi.size(), 0.02f, rng);
+        for (size_t i = 0; i < a.size(); ++i) wi[i] = top(a[i]);
+        for (auto& v : lo16) { v = random_half(rng, 11, 5); if (!f16) v = top(half_to_float(v)); }
+    }
+};
+int parity_half(cudaStream_t s) {
+    int bad = 0;
+    std::mt19937 rng(51);
+    for (int f16 = 0; f16 < 2; ++f16) {
+#if !defined(STRATA_USE_HIP)
+        if (f16) continue;   // the CUDA build has no FP16 image
+#endif
+        P::set_act_f16(f16 != 0);
+        for (int T : {64, 193, 320}) {
+            if (!P::gr_i8_takes(T)) { std::printf("level 3, T %d: not taken\n", T); return 1; }
+            const Half h(T, f16 != 0, rng);
+            const size_t rows = (size_t) (T + 63) / 64 * 64, image_bytes = rows * HD * 5 / 4;
+            const Dev<float> bo(h.bo), w(h.w);
+            const Dev<uint16_t> wi(h.wi), lo16(h.lo16);
+            const Dev<uint8_t> up(h.up);
+            for (int write = 1; write >= 0; --write) {
+                Dev<float> Ra(h.R), Rb(h.R), inja(h.inj), injb(h.inj), rsa((size_t) T * HCC), rsb((size_t) T * HCC);
+                Dev<uint16_t> xn16((size_t) T * HD);
+                Dev<uint8_t> ia(image_bytes), ib(image_bytes);
+                if (write) P::gr_write_norm_rs(Ra.p, bo.p, inja.p, HCC, w.p, EPS, rsa.p, xn16.p, T, s);
+                else P::gr_norm_rs(Ra.p, w.p, EPS, rsa.p, xn16.p, T, s);
+                P::dense_i8_rdna2_quantize(xn16.p, HD, ia.p, T, HD, s, !f16);
+                P::gr_write_image(Rb.p, write ? bo.p : nullptr, injb.p, w.p, wi.p, EPS, rsb.p, ib.p, f16 != 0, T, s);
+                // the up projection and the mix, on the R and rs of the write
+                const size_t guard = 2048;
+                Dev<uint8_t> il(rows * HLR * 5 / 4);
+                Dev<float> gated((size_t) T * HD), ma((size_t) T * HN + guard, 0x7f), mb((size_t) T * HN + guard, 0x7f);
+                Dev<uint16_t> ba((size_t) T * HN + guard, 0x7f), bb((size_t) T * HN + guard, 0x7f), ha((size_t) T * HN + guard, 0x7f), hb((size_t) T * HN + guard, 0x7f);
+                P::dense_i8_rdna2_quantize(lo16.p, HLR, il.p, T, HLR, s, !f16);
+                P::dense_i8_rdna2_product(il.p, 8, up.p, gated.p, T, HD, HLR, HD, false, s);
+                P::gr_mix_r(Ra.p, rsa.p, w.p, gated.p, ma.p, ba.p, T, s, ha.p);
+                P::gr_upmix_i8(il.p, up.p, Ra.p, rsa.p, w.p, mb.p, bb.p, hb.p, f16 != 0, T, s);
+                ck(cudaStreamSynchronize(s), "sync");
+                const auto differ = [](const auto& a, const auto& b) {
+                    const auto x = a.get(), y = b.get();
+                    long long n = 0;
+                    for (size_t i = 0; i < x.size(); ++i) n += std::memcmp(&x[i], &y[i], sizeof x[i]) != 0;
+                    return n;
+                };
+                long long image = 0;
+                const auto a = ia.get(), b = ib.get();
+                for (size_t i = 0; i < image_bytes; ++i) {   // [64 tokens][128 steps][group of 4]{ 4 x 64 values, 4 x { d0, d1, two sums Q8_0 does not read } }
+                    const size_t at = i % 320, token = i / (128 * 5120) * 64 + i % 5120 / 320 * 4 + (at < 256 ? at / 64 : (at - 256) / 16);
+                    if (token < (size_t) T && (at < 256 || (at - 256) % 16 < 8)) image += a[i] != b[i];
+                }
+                double worst = 0;
+                const auto x = xn16.get();
+                const auto got = injb.get();
+                for (int t = 0; t < T; ++t) {
+                    double want[HCC] = {}, ss = 0;
+                    for (int j = 0; j < HCC; ++j) {
+                        for (int d = 0; d < HD; ++d) {
+                            const auto wide = [](uint16_t v) { const uint32_t u = (uint32_t) v << 16; float f; std::memcpy(&f, &u, 4); return f; };
+                            const uint16_t v = x[(size_t) t * HD + d];
+                            want[j] += (double) (f16 ? half_to_float(v) : wide(v)) * wide(h.wi[(size_t) j * HD + d]);
+                        }
+                        ss += want[j] * want[j];
+                    }
+                    for (int j = 0; j < HCC; ++j) {
+                        const double e = std::fabs(got[(size_t) t * HCC + j] - want[j]) / (std::sqrt(ss / HCC) + 1e-30);
+                        worst = e <= worst ? worst : e == e ? e : 1e9;
+                    }
+                }
+                const long long d[] = {differ(Ra, Rb), differ(rsa, rsb), image, differ(ma, mb), differ(ba, bb), differ(ha, hb)};
+                bool ok = worst < 2e-5;
+                for (long long v : d) ok = ok && v == 0;
+                bad += !ok;
+                std::printf("level 3, %s, %s, T %3d | values that differ: R %lld, rs %lld, image %lld, mix %lld / %lld / %lld | inject %.1e of its rms | %s\n", f16 ? "FP16" : "BF16",
+                            write ? "write" : "norm ", T, d[0], d[1], d[2], d[3], d[4], d[5], worst, ok ? "ok" : "BAD");
+            }
+        }
+    }
+    return bad;
+}
+
+template <class F> double time_ms(cudaStream_t s, F&& f) {   // the median of five, after one that loads the code
+    static cudaEvent_t e[2] = {};
+    if (!e[0]) for (auto& v : e) ck(cudaEventCreate(&v), "event");
+    f();
+    std::vector<float> v;
+    for (int i = 0; i < 5; ++i) {
+        float m = 0;
+        ck(cudaEventRecord(e[0], s), "event");
+        f();
+        ck(cudaEventRecord(e[1], s), "event");
+        ck(cudaEventSynchronize(e[1]), "sync");
+        ck(cudaEventElapsedTime(&m, e[0], e[1]), "elapsed");
+        v.push_back(m);
+    }
+    std::sort(v.begin(), v.end());
+    return v[2];
+}
+void timing_half(int T, P::Gemm& gemm, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    const bool f16 = true;
+#else
+    const bool f16 = false;
+#endif
+    P::set_act_f16(f16);
+    std::mt19937 rng(8);
+    const Half h(T, f16, rng);
+    const size_t rows = (size_t) (T + 63) / 64 * 64;
+    Dev<float> R(h.R), bo(h.bo), inj(h.inj), w(h.w), rs((size_t) T * HCC), gated((size_t) T * HD);
+    Dev<uint16_t> wi(h.wi), lo16(h.lo16), xn16(rows * HD), bf((size_t) T * HN), half((size_t) T * HN);
+    Dev<uint8_t> up(h.up), image(rows * HD * 5 / 4), il(rows * HLR * 5 / 4);
+    P::dense_i8_rdna2_quantize(lo16.p, HLR, il.p, T, HLR, s, !f16);
+    const double a[] = {time_ms(s, [&] { P::gr_write_norm_rs(R.p, bo.p, inj.p, HCC, w.p, EPS, rs.p, xn16.p, T, s); }),
+                        time_ms(s, [&] { P::dense_i8_rdna2_quantize(xn16.p, HD, image.p, T, HD, s, !f16); }),
+                        time_ms(s, [&] { gemm.bf16(xn16.p, wi.p, inj.p, T, HCC, HD); }),
+                        time_ms(s, [&] { P::dense_i8_rdna2_product(il.p, 8, up.p, gated.p, T, HD, HLR, HD, f16, s); }),
+                        time_ms(s, [&] { if (f16) P::gr_mix_r_f16(R.p, rs.p, w.p, reinterpret_cast<const uint16_t*>(gated.p), 2 * HD, nullptr, bf.p, T, s, half.p);
+                                         else P::gr_mix_r(R.p, rs.p, w.p, gated.p, nullptr, bf.p, T, s, half.p); })};
+    const double b[] = {time_ms(s, [&] { P::gr_write_image(R.p, bo.p, inj.p, w.p, wi.p, EPS, rs.p, xn16.p, f16, T, s); }),
+                        time_ms(s, [&] { P::gr_upmix_i8(il.p, up.p, R.p, rs.p, w.p, nullptr, bf.p, half.p, f16, T, s); })};
+    std::printf("\nlevel 3, %d tokens, ms a half\n  write + norm %.3f, quantize %.3f, inject %.3f = %.3f -> gr_write_image %.3f\n  up %.3f, mix %.3f = %.3f -> gr_upmix_i8 %.3f\n", T, a[0], a[1], a[2],
+                a[0] + a[1] + a[2], b[0], a[3], a[4], a[3] + a[4], b[1]);
+    const double d = b[0] + b[1] - a[0] - a[1] - a[2] - a[3] - a[4];
+    std::printf("a chunk's halves against level 2 (with STRATA_PF_KEEP_F16), timed on this card: %+.1f ms on card 0's layers, %+.1f ms on card 1's\n", 48 * d, 32 * d);
+}
+
 void timing(int T, cudaStream_t s) {
     std::mt19937 rng(7);
     P::Gemm gemm;
@@ -165,24 +321,7 @@ void timing(int T, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
     gemm.set_f16_io(true);
 #endif
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "event");
-    ck(cudaEventCreate(&e1), "event");
-    const auto ms = [&](auto&& f) {
-        f();   // the first call loads code
-        std::vector<float> v;
-        for (int i = 0; i < 5; ++i) {
-            float m = 0;
-            ck(cudaEventRecord(e0, s), "event");
-            f();
-            ck(cudaEventRecord(e1, s), "event");
-            ck(cudaEventSynchronize(e1), "sync");
-            ck(cudaEventElapsedTime(&m, e0, e1), "elapsed");
-            v.push_back(m);
-        }
-        std::sort(v.begin(), v.end());
-        return (double) v[2];
-    };
+    const auto ms = [&](auto&& f) { return time_ms(s, f); };
     std::printf("\n%d tokens, ms a product\n%-13s %9s %9s %9s %6s\n", T, "case", "FP16", "quantize", "INT8", "ratio");
     float* y = dev<float>((size_t) T * 8192);
     uint8_t* image = dev<uint8_t>((size_t) (T + 63) / 64 * 64 * 8192 * 5 / 4);
@@ -208,6 +347,9 @@ void timing(int T, cudaStream_t s) {
             const double* t = chunk[hc][k];
             std::printf("a chunk's %s on card %d's layers, timed on this card: FP16 %.1f ms, INT8 %.1f ms (%+.1f)\n", hc ? "hyper-connections" : "products", k, t[0], t[1], t[1] - t[0]);
         }
+    cudaFree(y);
+    cudaFree(image);
+    timing_half(T, gemm, s);
 }
 
 }  // namespace
@@ -218,7 +360,7 @@ int main(int argc, char** argv) try {
     ck(cudaSetDevice(argc > 2 ? std::atoi(argv[2]) : 0), "device");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
-    const int bad = parity(s);
+    const int bad = parity_half(s) + parity(s);
     std::printf(bad ? "%d cases BAD\n" : "PASS\n", bad);
     if (T > 0) timing(T, s);
     return bad ? 1 : 0;

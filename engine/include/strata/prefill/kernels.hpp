@@ -164,6 +164,15 @@ bool gdn_recurrence_rdna2_any_arch(float* state, const float* h, const float* ga
 bool pf_keep_f16_takes(int64_t T);
 void gr_mix_r_f16(const float* R, const float* rs, const float* w_norm, const uint16_t* gated, int64_t ldg, float* mixed,
                   uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h);
+/// STRATA_PF_DENSE_I8=3 (hc_rdna2.cuh, wave32 RDNA2 cards): the hyper-connection steps around the INT8 projections.
+/// gr_write_image: gr_write_norm_rs, then the INT8 image of the normed rows (dense_i8_rdna2_quantize's, in the place of xn16) and
+/// their inject, written over the one it read; bo == nullptr: the norm alone, R is not written.  f16: the rows are rounded to FP16
+/// first, as xn16 holds them, else to BF16.  gr_upmix_i8: the up projection (Q8_0 rows, image of lo16) and gr_mix_r.
+bool gr_i8_takes(int64_t T);
+void gr_write_image(float* R, const float* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, void* image,
+                    bool f16, int64_t T, void* stream);
+void gr_upmix_i8(const void* image, const void* w_up, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16,
+                 uint16_t* mixed_h, bool f16, int64_t T, void* stream);
 void gdn_conv_f16(float* history, const uint16_t* qkv, int64_t ldq, const float* conv_w, float* h, int64_t T, float eps, void* stream);
 void gdn_recurrence_z16(float* state, const float* h, const float* gate, const float* beta, const uint16_t* z, int64_t ldz,
                         const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
