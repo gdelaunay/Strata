@@ -24,6 +24,7 @@
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
 #include "../../backends/cuda/prepared_moe.hpp"
 #endif
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/wide_lfuse_16.hpp"
@@ -219,6 +220,90 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     sum.w += sh.w;
     output4[c4] = sum;
 }
+// STRATA_FUSE_LAUNCHES: the end of a layer whose experts are partly resident in one launch - the wait for the CPU's rows, their
+// copy, moe_hit_add, the shared expert's sigmoid scale (GATED) and the combine.  A hit row is 0.0f + hit and a CPU row is read
+// where the pool wrote it, so every sum is the separate kernels'.
+template <bool GATED>
+__global__ void combine_wait_hits(const volatile uint32_t* flag, uint32_t value, const float4* __restrict__ cpu4,
+                                  const float4* __restrict__ hits4, const int32_t* __restrict__ dst,
+                                  const int32_t* __restrict__ count, const float* __restrict__ weights,
+                                  const float4* __restrict__ shared4, const float* __restrict__ sg,
+                                  float4* __restrict__ output4, int n4) {
+    const int tk = (int) blockIdx.y;
+    __shared__ int hit_mask;
+    if (threadIdx.x == 0) {
+        hit_mask = 0;
+#if defined(__HIPCC__) && defined(_WIN32)
+        const unsigned long long t0 = wall_clock64();   // 100 MHz; wait_flag_ge's 1.2 s bound: a stalled host never resets the display driver
+        uint32_t iter = 0;
+        while (*flag < value) {
+            strata_spin_pause();
+            if ((++iter & 255u) == 0u && wall_clock64() - t0 > 120'000'000ull) break;
+        }
+#else
+        while (*flag < value) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    const int nh = *count;
+    for (int h = threadIdx.x; h < nh; h += blockDim.x) {
+        const int r = dst[h];
+        if (r / KU == tk) atomicOr(&hit_mask, 1 << (r % KU));
+    }
+    __syncthreads();
+    const int mask = hit_mask;
+    const int c4 = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c4 >= n4) return;
+    cpu4 += (size_t) tk * KU * n4;
+    hits4 += (size_t) tk * KU * n4;
+    weights += tk * KU;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int e = 0; e < KU; ++e) {
+        const float w = weights[e];
+        const size_t at = (size_t) e * n4 + c4;
+        float4 p;
+        if ((mask >> e) & 1) {
+            const float4 h = hits4[at];
+            p = make_float4(0.0f + h.x, 0.0f + h.y, 0.0f + h.z, 0.0f + h.w);
+        } else {
+            p = cpu4[at];
+        }
+        if (e == 0) {
+            sum = make_float4(p.x * w, p.y * w, p.z * w, p.w * w);
+        } else {
+            sum.x = fmaf(p.x, w, sum.x);
+            sum.y = fmaf(p.y, w, sum.y);
+            sum.z = fmaf(p.z, w, sum.z);
+            sum.w = fmaf(p.w, w, sum.w);
+        }
+    }
+    const float4 sh = shared4[(size_t) tk * n4 + c4];
+    if constexpr (GATED) {   // as in combine_k_vec4: the product rounded on its own, then added
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+#if defined(__HIPCC__)
+        sum.x += sh.x * g;
+        sum.y += sh.y * g;
+        sum.z += sh.z * g;
+        sum.w += sh.w * g;
+#else
+        sum.x += __fmul_rn(sh.x, g);
+        sum.y += __fmul_rn(sh.y, g);
+        sum.z += __fmul_rn(sh.z, g);
+        sum.w += __fmul_rn(sh.w, g);
+#endif
+    } else {
+        sum.x += sh.x;
+        sum.y += sh.y;
+        sum.z += sh.z;
+        sum.w += sh.w;
+    }
+    output4[(size_t) tk * n4 + c4] = sum;
+}
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -295,6 +380,22 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
                static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                reinterpret_cast<const float4*>(hits), dst, count, weights, reinterpret_cast<const float4*>(shared),
                reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_moe_combine_wait_hits(const uint32_t* flag, uint32_t value, const float* cpu, const float* hits, const int32_t* dst,
+                                  const int32_t* count, const float* weights, const float* shared, const float* sg, float* output,
+                                  int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    if (!stream || !native_moe_combine_hits_supported(cpu, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+        throw std::invalid_argument("native MoE combine (wait + hits) requires the compiled top-k and aligned spans");
+    const int n4 = (int) (n_embd >> 2);
+    const dim3 grid(unsigned((n4 + 127) / 128), (unsigned) n_tok);
+    const auto cs = static_cast<cudaStream_t>(stream);
+    const auto *c4 = reinterpret_cast<const float4*>(cpu), *h4 = reinterpret_cast<const float4*>(hits),
+               *s4 = reinterpret_cast<const float4*>(shared);
+    auto* o4 = reinterpret_cast<float4*>(output);
+    if (sg) combine_wait_hits<true><<<grid, 128, 0, cs>>>(flag, value, c4, h4, dst, count, weights, s4, sg, o4, n4);
+    else combine_wait_hits<false><<<grid, 128, 0, cs>>>(flag, value, c4, h4, dst, count, weights, s4, sg, o4, n4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
