@@ -4535,6 +4535,38 @@ __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32
     acc[(int64_t) u_tok[u] * N + d] += s;
 }
 
+// STRATA_PF_SCATTER_TOK=1: the same sums, a token of the group a block: 16-byte loads, the token's rows asked for together (a token has one or two rows in
+// most groups), and its part of acc beside them.
+__global__ void __launch_bounds__(256, 4) moe_scatter_add_tok_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ u_tok, const int32_t* __restrict__ u_off,
+                                                                     const int32_t* __restrict__ u_rows, const float* __restrict__ u_w, float* __restrict__ acc) {
+    constexpr int PER = N / 4 / 256;
+    static_assert(N % 1024 == 0, "a thread takes whole float4s");
+    const int u = (int) blockIdx.x, t = (int) threadIdx.x, j1 = u_off[u + 1];
+    int j = u_off[u];
+    float4* a = reinterpret_cast<float4*>(acc + (int64_t) u_tok[u] * N) + t;
+    float4 s[PER], v[PER], b[PER];
+    const float4* d = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j] * N) + t;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) { v[k] = d[256 * k]; b[k] = a[256 * k]; s[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+    for (;;) {
+        const float w = u_w[j];
+        const bool more = ++j < j1;
+        float4 n[PER];
+        if (more) {
+            d = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j] * N) + t;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) n[k] = d[256 * k];
+        }
+#pragma unroll
+        for (int k = 0; k < PER; ++k) s[k] = make_float4(fmaf(w, v[k].x, s[k].x), fmaf(w, v[k].y, s[k].y), fmaf(w, v[k].z, s[k].z), fmaf(w, v[k].w, s[k].w));
+        if (!more) break;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) v[k] = n[k];
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) a[256 * k] = make_float4(b[k].x + s[k].x, b[k].y + s[k].y, b[k].z + s[k].z, b[k].w + s[k].w);
+}
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ float sh[32];
@@ -8007,6 +8039,16 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
     if (n_u <= 0) return;
+    static const bool tok = [] {
+        const char* e = std::getenv("STRATA_PF_SCATTER_TOK"); const bool on = e != nullptr && std::atoi(e) != 0;
+        if (on) std::fprintf(stderr, "strata prefill: STRATA_PF_SCATTER_TOK=1: layer-major: the experts' rows are added a token a block (same bits)\n");
+        return on;
+    }();
+    if (tok && N % 1024 == 0 && ((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(acc)) & 15) == 0) {
+        moe_scatter_add_tok_kernel<<<(unsigned) n_u, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+        check("moe_scatter_add_tok");
+        return;
+    }
     const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
     moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     check("moe_scatter_add");
