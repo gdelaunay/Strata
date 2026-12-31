@@ -1,7 +1,7 @@
 # Strata — fork `local/opti-nemochonk` (NemoChonk / Mistral 5 Nano Preview)
 
 Fork local de [Strata](https://github.com/Niko1221/Strata) — branche `local/opti-nemochonk`,
-poussée sur origin (fork `gdelaunay/Strata`) avec go Goulwen — **jamais vers upstream**
+poussée sur origin (fork `gdelaunay/Strata`) avec go explicite — **jamais vers upstream**
 (Niko1221/Strata ; remote `upstream` en push DISABLED). Base : upstream/main `03bfd7fa6`
 (v0.2.47, engine 0.1.99, HIP). But : faire tourner NemoChonk-Nano-95B-A7B en **dual 2× GPU**
 sur le setup ci-dessous. Patchs locaux **opt-in** : ils ne s'appliquent que si le peer est
@@ -10,8 +10,8 @@ actif, défauts upstream préservés sinon.
 ## Setup cible
 
 - **CPU / RAM** : i7-10700K · 32 Go DDR4-2400
-- **GPU** : 2× AMD RDNA2 **gfx1032** — RX 6600 8 Go (device HIP 0, écrans branchés) + RX 6600 XT 8 Go (device HIP 1)
-- **OS** : Windows, WDDM (driver 32.0.21045.35002) · stockage NVMe
+- **GPU** : 2× AMD RDNA2 **gfx1032** — RX 6600 8 Go (device HIP 0) + RX 6600 XT 8 Go (device HIP 1)
+- **OS** : Windows, WDDM · stockage NVMe
 - **Modèle servi** : NemoChonk-Nano-95B-A7B-Preview GSQ-RCO **IQ2_XXS** (28,1 Go, 2,25 bpw,
   experts 22,54 GiB, **quants mixtes par couche** : IQ2_XXS/IQ2_XS/IQ3_S/IQ3_XXS/IQ4_NL/I8),
   arch `nemochonk`, runtime **ncx** (`strata-nemochonk.exe`, cible CMake `ncx`).
@@ -109,3 +109,41 @@ Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\termin
   est actif). Root cause pas pinchée.
 - Piste amont non testée : la ligne ARCH applique une table de tuning « RX 6700 XT gfx1031 »
   à du gfx1032 (valide en mono et en dual après les 3 patchs, mais pas optimisée pour gfx1032).
+
+## E. Verdicts moteur+machine (fractal) — ne pas retester sans justification nouvelle
+
+Copie de la section D du README de la branche `local/opti` — mêmes verdicts, valables pour toutes
+les branches Strata de cette machine. Sources complètes : subsection « Moteur+machine — à reporter »
+de `Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PISTES-ECARTEES.md` (repo F:\Models).
+
+- **`STRATA_WIN_HIP_RISKY=1`** : ne pas tenter — débloque `--adapt-async`/`STRATA_ADAPT_OVERLAP`
+  refusés sur Windows HIP au prix d'un précédent GPU fault gfx1030 + reset pilote (event 4101).
+- **Réserve VRAM < 640 MiB** (`--vram-reserve-mib 512/320`, `STRATA_WDDM_VRAM_FLOOR=0`) : ne pas
+  tester — 640 MiB = plancher de sécurité WDDM du moteur (`low_vram_rules.hpp`), en dessous
+  Windows page la mémoire GPU vers la RAM.
+- **RDNA23 sur gfx1032** : pas de build — les gardes (`rdna23_opt.hpp`, `q4_rdna23.cu`) n'acceptent
+  que gfx1100 42/84 CU ou gfx1031 20/40 CU ; nos gfx1032 28/32 CU 8 Go échouent sur tous les critères.
+- **Voies structurellement mortes** : `FNX_*` (SPLIT_ENGINE Linux/NVIDIA), `STRATA_KVA=1` (mono-GPU),
+  `STRATA_DMA_BATCH` (CUDA 13+), `VRAM_ELASTIC`/`SPLIT_ENGINE` (NVIDIA/Linux), `--kv-grow` (refusé
+  en multi-GPU), `STRATA_SPLIT_CHUNK16K=1` (gfx12), helper caches (CUDA 2 cartes),
+  `STRATA_PRIMARY_DEVICE` (layer split refusé avec), `STRATA_STAGER_*` (calibré blobs SSD, arène
+  RAM pinnée chez nous).
+- **Sampling GPU du draft MTP en dual gfx1032** (C5) : pas de chemin de sampling GPU du draft sur
+  notre setup dual (gates matériels) — analyse source, écarté sans campagne.
+- **Paths tunés gatés off HIP par politique** (Suite 2) : tri source exhaustif — aucun applicable à
+  notre config (mono-requête, types IQ, gfx1032, spec K=3) : tq_sub8/tq_stage (trellis), GR_V70
+  (Volta), rdna_gr (gfx11+), fuse_hits/zero_copy_combine (dec_batch), one_token_self_commit (T==1),
+  gu_nt512 (types K-quants/Q8_0), gates `#if !HIPCC`.
+- **`STRATA_GRAPH_PRIO=1`** : mort sur build HIP — `graph_prio_on()` (verify.cpp:391-407) retourne
+  false dès que `STRATA_USE_HIP` est défini ; priorité de streams dans les graphes capturés =
+  CUDA/NVIDIA only.
+- **`--dump-routing` / `STRATA_L3_PF`** : chemin one-shot mono-GPU uniquement, inutilisable en serve.
+- **Défauts du setup Strata** (audit groupé 2026-12-28) : clos, aucune candidate actionnable —
+  réserves VRAM/WDDM, PIN=2/reserve256, keep-free 4, KV/prefill/spec et presets déjà clos, adoptés
+  ou imposés ; `ARENA_RAM_WAIT_S=90` ne concerne que le gate de lancement ; `ROCBLAS_VERBOSE=1` ne
+  journalise qu'à l'initialisation.
+- **`STRATA_FUSE_CONVAB=1`** : forceable sur HIP mais mesure amont −0,3 % (gfx1201) → écarté sans
+  justification nouvelle (règle config-gated).
+- **A4 PCIe share / A5 `STRATA_ADAPT_LAG=2`** : PcieAuto déjà actif sur gfx103x discret
+  (`pcie_share_rule.hpp:48`, misses ~0,3 %) ; swaps d'experts rares (cache ~99,7 % de la masse
+  routée) → effets probables sous le bruit. `STRATA_PCIE_FAST_LINK=1` N/A en PCIe gen3.
