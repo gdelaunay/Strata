@@ -203,7 +203,7 @@ void LmCpu::Impl::loop() {
             compute(s, *j.layer);
             ms = ms_between(a, Clock::now());
             const int64_t N = j.layer->f.n_embd;
-            cudaError_t e = cudaMemcpyAsync(s.x, out + s.t0 * N, (size_t) (s.n * N) * 4, cudaMemcpyHostToDevice, up);
+            cudaError_t e = checking() ? cudaSuccess : cudaMemcpyAsync(s.x, out + s.t0 * N, (size_t) (s.n * N) * 4, cudaMemcpyHostToDevice, up);   // (checking: the card still reads s.x)
             if (e == cudaSuccess) e = cudaEventRecord(s.out, up);
             if (e != cudaSuccess) why = cudaGetErrorString(e);
         }
@@ -307,7 +307,12 @@ int64_t LmCpu::begin_layer(int64_t l, int64_t tokens, int n_expert, const kernel
         } else if (src->pinned(l, e) || !src->transient(l, e)) {
             b = {src->blob_stable(l, e), f.up_off, f.down_off};
         }
-        if (b.p == nullptr) return 0;
+        if (b.p == nullptr) {
+            static bool said = false;
+            if (!said) std::fprintf(stderr, "strata prefill: STRATA_PF_LM_CPU: layer %lld stays on the card: expert %d has no lasting place in RAM\n", (long long) l, e);
+            said = true;
+            return 0;
+        }
     }
     m.layer = std::move(ly);
     m.layer_at = l;
@@ -355,9 +360,9 @@ bool LmCpu::collect(int c, float* acc, void* cs, std::string& err) {
     s.n = 0;
     if (const cudaError_t e = cudaStreamWaitEvent((cudaStream_t) cs, s.out, 0); e != cudaSuccess) { err = std::string("prefill (layer-major): the CPU's sums: ") + cudaGetErrorString(e); return false; }
     if (checking()) {   // the card did these tokens too: what its experts added, against the CPU's sums
-        std::vector<float> card((size_t) n), cpu((size_t) n);
+        std::vector<float> card((size_t) n);
+        const float* cpu = m.out + s.t0 * m.layer->f.n_embd;
         cudaMemcpyAsync(card.data(), acc, card.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
-        cudaMemcpyAsync(cpu.data(), s.x, cpu.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
         cudaStreamSynchronize((cudaStream_t) cs);
         double d = 0.0, a = 0.0;
         for (size_t i = 0; i < card.size(); ++i) { const double v = (double) card[i] - s.base[i], e = cpu[i] - v; d += e * e; a += v * v; }
