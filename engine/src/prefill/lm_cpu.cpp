@@ -4,6 +4,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/rows32.hpp"
 #include "strata/prefill/simt_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -80,7 +81,7 @@ struct LmCpu::Impl {
     std::condition_variable cv;
     std::thread th;
     // work of one job
-    std::vector<uint8_t> act;
+    std::vector<kernels::cpu::Act32> act;
     std::vector<float> rows;
     std::vector<int32_t> place;
     std::vector<Task> tasks;
@@ -107,42 +108,50 @@ struct Ctx {
     const Task* tasks;
     const int32_t* place;
     const float *x, *w;
-    uint8_t* act;
-    size_t act_stride;
+    kernels::cpu::Act32* act;
     float *rows, *out;
     int64_t n;
 };
 void quant_task(void* vp, int i) {
     const Ctx& c = *(const Ctx*) vp;
-    for (int64_t t = (int64_t) i * 16; t < std::min<int64_t>(c.n, (int64_t) (i + 1) * 16); ++t)
-        kernels::cpu::native_quant_act(*c.f, c.x + t * c.f->n_embd, c.act + (size_t) t * c.act_stride);
+    const int64_t N = c.f->n_embd;
+    for (int64_t t = (int64_t) i * 16; t < std::min<int64_t>(c.n, (int64_t) (i + 1) * 16); ++t) kernels::cpu::act32_quant(c.x + t * N, (int) N, c.act + t * (N / 256));
 }
 void expert_task(void* vp, int i) {
+    using kernels::cpu::Act32;
     const Ctx& c = *(const Ctx*) vp;
     const Task& k = c.tasks[i];
     const Blob& b = c.blob[k.e];
-    kernels::cpu::NativeFmt f = *c.f;
-    f.up_off = b.up; f.down_off = b.down;
+    const kernels::cpu::NativeFmt& f = *c.f;
     const int N = (int) f.n_embd, FF = (int) f.n_ff;
-    const size_t hb = (f.h_bytes + 63) & ~(size_t) 63;
     thread_local std::vector<float> ff;
-    thread_local std::vector<uint8_t> hq;
-    ff.resize((size_t) kTaskRows * FF); hq.resize((size_t) kTaskRows * hb);
-    const void *a[kTaskRows], *hp[kTaskRows];
-    float *h[kTaskRows], *o[kTaskRows];
+    thread_local std::vector<Act32> hq;
+    ff.resize((size_t) kTaskRows * FF); hq.resize((size_t) kTaskRows * (FF / 256));
+    const Act32 *a[kTaskRows], *hp[kTaskRows];
+    float *h[kTaskRows], *o[kTaskRows], gate[8][kBlock], up[8][kBlock], *gp[8], *upp[8];
+    for (int j = 0; j < 8; ++j) { gp[j] = gate[j]; upp[j] = up[j]; }
     for (int r = 0; r < k.n; ++r) {
         const int32_t at = c.place[(size_t) k.at + r];
-        a[r] = c.act + (size_t) (at / kRoutes) * c.act_stride;
+        a[r] = c.act + (size_t) (at / kRoutes) * (N / 256);
         h[r] = ff.data() + (size_t) r * FF;
-        hp[r] = hq.data() + (size_t) r * hb;
+        hp[r] = hq.data() + (size_t) r * (FF / 256);
         o[r] = c.rows + (size_t) at * N;
     }
-    constexpr int G = kernels::cpu::MAXT;
     for (int r = 0; r < FF; r += kBlock)
-        for (int g = 0; g < k.n; g += G) kernels::cpu::native_gu_rows(f, b.p, a + g, std::min(G, k.n - g), h + g, r, std::min(r + kBlock, FF));
-    for (int r = 0; r < k.n; ++r) kernels::cpu::native_quant_h(f, h[r], hq.data() + (size_t) r * hb);
+        for (int g = 0; g < k.n; g += 8) {
+            const int nt = std::min(8, k.n - g), nr = std::min(kBlock, FF - r);
+            kernels::cpu::rows32(f.gu_type, b.p + (size_t) r * f.gu_row, f.gu_row, N, a + g, nt, gp, nr);
+            kernels::cpu::rows32(f.gu_type, b.p + b.up + (size_t) r * f.gu_row, f.gu_row, N, a + g, nt, upp, nr);
+            for (int t = 0; t < nt; ++t) for (int j = 0; j < nr; ++j) h[g + t][r + j] = (gate[t][j] / (1.0f + std::exp(-gate[t][j]))) * up[t][j];
+        }
+    for (int r = 0; r < k.n; ++r) kernels::cpu::act32_quant(h[r], FF, hq.data() + (size_t) r * (FF / 256));
     for (int r = 0; r < N; r += kBlock)
-        for (int g = 0; g < k.n; g += G) kernels::cpu::native_down_rows(f, b.p, hp + g, std::min(G, k.n - g), o + g, r, std::min(r + kBlock, N));
+        for (int g = 0; g < k.n; g += 8) {
+            const int nt = std::min(8, k.n - g);
+            float* op[8];
+            for (int t = 0; t < nt; ++t) op[t] = o[g + t] + r;
+            kernels::cpu::rows32(f.d_type, b.p + b.down + (size_t) r * f.d_row, f.d_row, FF, hp + g, nt, op, std::min(kBlock, N - r));
+        }
 }
 void sum_task(void* vp, int i) {
     const Ctx& c = *(const Ctx*) vp;
@@ -158,8 +167,7 @@ void LmCpu::Impl::compute(const Slot& s, const Layer& ly) {
     Ctx c;
     c.f = &ly.f; c.blob = ly.blob.data(); c.n = n;
     c.x = x + s.t0 * N; c.w = w + s.t0 * kRoutes; c.out = out + s.t0 * N;
-    c.act_stride = (ly.f.act_bytes + 63) & ~(size_t) 63;
-    if (act.size() < (size_t) n * c.act_stride) act.resize((size_t) n * c.act_stride);
+    if (act.size() < (size_t) (n * (N / 256))) act.resize((size_t) (n * (N / 256)));
     if (rows.size() < (size_t) (n * kRoutes * N)) rows.resize((size_t) (n * kRoutes * N));
     c.act = act.data(); c.rows = rows.data();
     // the rows by expert, token order inside one; the longest tasks first
@@ -291,7 +299,7 @@ int64_t LmCpu::begin_layer(int64_t l, int64_t tokens, int n_expert, const kernel
     m.timed = true;
     m.starved = m.waited = false;
     m.seen += tokens;
-    if (src == nullptr || f.had_gu || f.had_d || f.tail_off != 0 || kernels::cpu::q2_native_kernels(f.gu_type) || kernels::cpu::q2_native_kernels(f.d_type)) return 0;
+    if (src == nullptr || f.had_gu || f.had_d || f.tail_off != 0 || !kernels::cpu::rows32_ok(f.gu_type) || !kernels::cpu::rows32_ok(f.d_type) || f.n_embd % 256 != 0 || f.n_ff % 256 != 0) return 0;
     int64_t X = asked();
     if (X == 1) X = rate > 0.0 && m.layer_ms > 0.0 ? (int64_t) (m.eta * m.layer_ms * rate) : 128;
     X = std::min({X, m.cap, tokens - tokens / 4}) & ~(int64_t) 15;

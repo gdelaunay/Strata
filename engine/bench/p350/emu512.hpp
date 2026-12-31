@@ -83,6 +83,12 @@ static inline float e_reduce(emu512 a) {   // GCC's _mm512_reduce_add_ps: halves
     float h[8], q[4]; EL(8) h[i] = a.f[8 + i] + a.f[i]; EL(4) q[i] = h[4 + i] + h[i];
     return (q[2] + q[0]) + (q[3] + q[1]);
 }
+E1 e_add32(emu512i a, emu512i b) { EL(16) a.d[i] += b.d[i]; return a; }
+E1 e_unpacklo64(emu512i a, emu512i b) { emu512i r; EL(8) r.q[i] = (i & 1 ? b : a).q[i & 6]; return r; }
+E1 e_unpackhi64(emu512i a, emu512i b) { emu512i r; EL(8) r.q[i] = (i & 1 ? b : a).q[(i & 6) + 1]; return r; }
+E1 e_shuffle_lanes(emu512i a, emu512i b, int m) { emu512i r; EL(8) r.q[i] = (i < 4 ? a : b).q[2 * ((m >> (2 * (i / 2))) & 3) + (i & 1)]; return r; }
+static inline emu512 e_loadps(const float* p) { emu512 r; std::memcpy(&r, p, 64); return r; }
+static inline emu512 e_mulps(emu512 a, emu512 b) { EL(16) a.f[i] *= b.f[i]; return a; }
 #undef EL
 #undef E1
 #undef M
@@ -165,3 +171,9 @@ static inline float e_reduce(emu512 a) {   // GCC's _mm512_reduce_add_ps: halves
 #define _mm512_fmadd_ps e_fma
 #define _mm512_reduce_add_ps e_reduce
 #define _cvtu64_mask64(x) ((uint64_t) (x))
+#define _mm512_add_epi32 e_add32
+#define _mm512_unpacklo_epi64 e_unpacklo64
+#define _mm512_unpackhi_epi64 e_unpackhi64
+#define _mm512_shuffle_i64x2 e_shuffle_lanes
+#define _mm512_load_ps e_loadps
+#define _mm512_mul_ps e_mulps

@@ -4,7 +4,8 @@
 // routed experts of the super-chunk's first X tokens.  Their inputs are ready as soon as their sub-chunk's attention half is done, and their sums are needed only at
 // the next layer's hyper-connection write, so the pool works through nearly the whole layer while the card does the other tokens' experts.
 //
-// The arithmetic is the decode's for an expert that is not in VRAM (native_gu_rows, native_quant_h, native_down_rows), summed in route order.
+// The arithmetic is the card's int8 prompt kernels' (rows32.hpp): same weights, same int8 activations with a scale per 32 values, FP32 sums in route order.  Only the
+// order of the additions differs.
 //
 //   STRATA_PF_LM_CPU=0 (default)  off
 //                   =1            X follows the measured speeds, layer after layer (the sums' placement then changes from run to run, as with STRATA_PREFILL_CPU_SHARE)

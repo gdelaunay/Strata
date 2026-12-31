@@ -4,6 +4,7 @@
 // planes (two 4-bit codes or four 2-bit codes a byte), so vpermi2b looks up to 64 indices of a 256-value block up at once, and shifts and one small table
 // turn the codes back into the same magnitudes.  Everything after the decode is iq_avx512.cpp's arithmetic, in either of its two orders.
 #include "strata/kernels/cpu/iq_vbmi.hpp"
+#include "strata/kernels/cpu/rows32.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -270,6 +271,53 @@ void rows_ty(int type, const uint8_t* w, size_t rb, int n, const void* const* ac
     }
 }
 
+// Act32: the four steps' sixteen sums (eight a scale) are folded to two a scale before they become floats
+template <int TY, int NT>
+void rows32_nt(const uint8_t* w, size_t row_bytes, int n, const Act32* const* act, float* const* out, int rows) {
+    const Tables& tab = tables();
+    const int nb = n / QK_K;
+    const __m512i zero = _mm512_setzero_si512();
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* b = w + (size_t) r * row_bytes;
+        __m512 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+        for (int i = 0; i < nb; ++i, b += Fmt<TY>::bytes) {
+            if (prefetch_ahead > 0) {
+                _mm_prefetch((const char*) b + prefetch_ahead, _MM_HINT_T0);
+                _mm_prefetch((const char*) b + prefetch_ahead + 64, _MM_HINT_T0);
+            }
+            Block d;
+            Fmt<TY>::decode(tab, b, d);
+            const __m512 dx = _mm512_set1_ps(h2f(u16(b)));
+#pragma GCC unroll 8
+            for (int t = 0; t < NT; ++t) {
+                const Act32& y = act[t][i];
+                __m512i s[4];
+                for (int j = 0; j < 4; ++j) {
+                    const __m512i v = ld(y.q + 64 * j);
+                    s[j] = _mm512_dpwssd_epi32(zero, _mm512_maddubs_epi16(d.g[j], _mm512_mask_sub_epi8(v, d.m[j], zero, v)), d.sc[j]);
+                }
+                const __m512i a = _mm512_add_epi32(_mm512_unpacklo_epi64(s[0], s[1]), _mm512_unpackhi_epi64(s[0], s[1]));
+                const __m512i c = _mm512_add_epi32(_mm512_unpacklo_epi64(s[2], s[3]), _mm512_unpackhi_epi64(s[2], s[3]));
+                const __m512i u = _mm512_add_epi32(_mm512_shuffle_i64x2(a, c, 0x88), _mm512_shuffle_i64x2(a, c, 0xDD));
+                acc[t] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(u), _mm512_load_ps(y.d)), dx, acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = Fmt<TY>::K * _mm512_reduce_add_ps(acc[t]);
+    }
+}
+template <int TY>
+void rows32_ty(int nt, const uint8_t* w, size_t rb, int n, const Act32* const* act, float* const* out, int rows) {
+    for (int t = 0; t < nt;) {
+        const int k = nt - t >= 8 ? 8 : nt - t >= 4 ? 4 : nt - t >= 2 ? 2 : 1;
+        if (k == 8) rows32_nt<TY, 8>(w, rb, n, act + t, out + t, rows);
+        else if (k == 4) rows32_nt<TY, 4>(w, rb, n, act + t, out + t, rows);
+        else if (k == 2) rows32_nt<TY, 2>(w, rb, n, act + t, out + t, rows);
+        else rows32_nt<TY, 1>(w, rb, n, act + t, out + t, rows);
+        t += k;
+    }
+}
+
 }  // namespace
 
 bool iqv_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22; }
@@ -277,6 +325,17 @@ bool iqv_supported(int type) noexcept { return type == 16 || type == 17 || type 
 void iqv_rows(int type, bool wide, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     if (wide) rows_ty<true>(type, w, row_bytes, n, act, nt, out, r0, r1);
     else rows_ty<false>(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+void iqv_rows32(int type, const uint8_t* w, size_t row_bytes, int n, const Act32* const* act, int nt, float* const* out, int rows) {
+    switch (type) {
+        case 16: rows32_ty<16>(nt, w, row_bytes, n, act, out, rows); break;
+        case 17: rows32_ty<17>(nt, w, row_bytes, n, act, out, rows); break;
+        case 18: rows32_ty<18>(nt, w, row_bytes, n, act, out, rows); break;
+        case 21: rows32_ty<21>(nt, w, row_bytes, n, act, out, rows); break;
+        case 22: rows32_ty<22>(nt, w, row_bytes, n, act, out, rows); break;
+        default: std::abort();
+    }
 }
 
 }  // namespace strata::kernels::cpu
