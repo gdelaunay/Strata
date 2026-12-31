@@ -7608,6 +7608,15 @@ void Engine::forward(const int* ids, int T) {
                 else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             }
             if (peer) {
+                // The HIP IQ expert kernels pick their decode path from the host-side layer-code globals
+                // (set_gguf_iq_layer_codes). pool_group sets them for GPU0 inside run_moe_pool, which runs AFTER
+                // dispatch, so without this the peer card decoded every layer with the previous layer's codecs
+                // (garbage expert rows on mixed-quant GGUFs). Set this layer's codes first; the colw2 pointers
+                // are GPU0 device buffers, so the peer keeps nullptr (row-major W2 from its own shard).
+                if (pack.iq_experts()) {
+                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, nullptr);
+                }
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
