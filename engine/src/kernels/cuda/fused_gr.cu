@@ -11,6 +11,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/hc_tu117.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -6235,6 +6236,15 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     } else gr_up_q8_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
 }
 void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (hc_tu117_on() && hc_tu117_supported(m.a, m.T) && hc_soa128_lookup(m.a[0].q8_down) == 1 && hc_soa128_lookup(m.a[0].q8_up) == 3) {   // STRATA_HC_TU117
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        hc_tu117_down(m.a, m.T, scratch, st);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        hc_tu117_up(m.a, m.T, scratch, st);
+        return;
+    }
+#endif
     float* part = scratch;
     float* ssg = scratch + (size_t) m.T * Q8_NKC * PR;
     switch (m.T) {
@@ -14596,6 +14606,7 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 static bool hc_soa128_sm75_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+    if (hc_tu117_on()) return true;   // its own kernels, on any CUDA card; windows past 8 tokens are read in slices
     static const int env = [] {
         const char* v = std::getenv("STRATA_HC_SOA128_SM75");
         return (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
@@ -14664,7 +14675,8 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
         static bool logged_sm75 = false;
         if (sm75 && !logged_sm75) {
             logged_sm75 = true;
-            std::fprintf(stderr, "strata hc: STRATA_HC_SOA128_SM75=1 repacking HC Q8_0 weights to coalesced SoA128 (FP32-exact, +0 MiB)\n");
+            std::fprintf(stderr, "strata hc: %s=1 repacking HC Q8_0 weights to coalesced SoA128 (FP32-exact, +0 MiB)\n",
+                         hc_tu117_on() ? "STRATA_HC_TU117" : "STRATA_HC_SOA128_SM75");
         }
         std::lock_guard<std::mutex> lk(hc_soa128_mu());
         hc_soa128_map()[q8_dev] = is_up ? (sm75 ? 3 : 2) : 1;
