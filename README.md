@@ -28,13 +28,14 @@ Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\termin
 - **Empreinte mesurée** (ctx 8192, dual) : ~8 Go VRAM GPU0 + 6,4 Go VRAM GPU1 (peer pool) + 6 Go RAM
   pinnée + ~7-10 Go RAM pageable + buffers → **prévoir ~15 Go de RAM libre au launch**.
 
-**Perfs de référence** (smoke HTTP 2026-12-31, build `2004f25bc`, dual, temp 0 effort low —
-pas une campagne) : prompt court (23 tok) → décodé **24-27,5 tok/s** ; prompt long
-(5245 tok) → prefill **~33 tok/s à froid** (process frais), **~165 tok/s à pool chaud**
-(après une première requête qui a promu les experts chauds en VRAM), décodé **~24-26 tok/s**,
-load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
-`Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PROTOCOLE-MESURES.md` (harnais :
-`NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/runs-strata/2026-12-31-nemochonk-mesure-standard-dual/`).
+**Perfs de référence** (build `2004f25bc`, dual, temp 0 effort low) :
+- **Campagne standard 3 runs process frais** (2026-12-31 nuit, « standard nemochonk v1 » : prompt-long
+  tronqué 20 000 car. ≈ 5245 tok car ctx 8192, max_tokens 2000) : **3/3 runs valides** — prefill
+  **médiane 34,6 tok/s** (34,1-34,8), décodé **médiane 27,1 tok/s** (26,6-27,3), finish stop,
+  cache experts ~56 % de hit. Artefacts :
+  `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/runs-strata/2026-12-31-nemochonk-mesure-standard-dual/`.
+- Smokes : prompt court (23 tok) → décodé 24-27,5 tok/s ; prompt long 5245 tok → prefill ~33 tok/s
+  à froid (process frais), ~165 tok/s à pool chaud (après une première requête), load ~35 s.
 
 ## B. Contenu du fork
 
@@ -98,10 +99,9 @@ load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
 
 ## D. Points ouverts (2026-12-31)
 
-- **Mesures standard dual** (3 runs process frais, protocole PROTOCOLE-MESURES) : campagne en
-  cours — voir § A.
 - **Test IQ3_XXS** (37,0 Go, téléchargé et vérifié) en dual vs IQ2_XXS : dek/s + qualité,
-  arbitrage Goulwen.
+  arbitrage Goulwen. Attention au fit : experts 30,5 GiB (vs 22,5) → vérifier la RAM libre
+  avant launch (pageable auto-dimensionné sur la RAM libre ; en dessous, débordement SSD).
 - **Limite connue mono** : prefill long avec le `pp_max=4096` par défaut (HIP) — chemin
   « borrow » pp-pool qui évince des slots à chaud → ULF 719 ; workaround validé
   `NCX_PP_CHUNK=0`. Le dual n'est pas concerné (`pp_begin` retourne `tmax` quand le peer
