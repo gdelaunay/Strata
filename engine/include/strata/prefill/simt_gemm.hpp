@@ -24,6 +24,7 @@ int parts();
 int dense_mode();
 int variant();
 void set_variant(int v);   ///< tests and bench; -1: STRATA_SIMT_VARIANT
+void set_narrow(bool on);  ///< tests and bench: false sends products of one to four outputs through the general kernel too (same bits)
 uint64_t launches();       ///< products run by this kernel: the proof of which path ran
 
 /// Y[T, N] (row stride ldy, 0 = N) = X[T, K] . W[N, K]^T.  False: nothing launched (no kernel for these formats or this shape).

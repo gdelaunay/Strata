@@ -146,7 +146,7 @@ int parity() {
         bad += var_bad != 0 || host_bad != 0;
     }
     // BF16 x BF16 (hyper-connections, router) and FP16 x BF16: against the host's sums and cublasSgemm
-    const int64_t bf[][3] = {{512, 256, 8192}, {512, 8192, 256}, {187, 256, 2048}, {130, 512, 2048}, {5, 24, 2048}};
+    const int64_t bf[][3] = {{512, 256, 8192}, {512, 8192, 256}, {187, 256, 2048}, {130, 512, 2048}, {5, 24, 2048}, {512, 4, 8192}, {367, 4, 8192}, {130, 1, 2048}, {77, 3, 2048}};
     for (const auto& s : bf) {
         const int64_t T = s[0], N = s[1], K = s[2];
         std::vector<float> xf((size_t) (T * K)), wf((size_t) (N * K));
@@ -164,7 +164,7 @@ int parity() {
         for (int v = 0; v < 4; ++v) {
             CK(cudaMemset(Y.p, 0xff, (size_t) (T * N * 4)));
             bool ok = true;
-            if (v < 3) { simt::set_variant(v); ok = simt::gemm(simt::kBf16, X.as<uint16_t>(), simt::kBf16, W.p, Y.as<float>(), T, N, K, 0, nullptr); }
+            if (v < 3) { simt::set_variant(v); simt::set_narrow(v == 0); ok = simt::gemm(simt::kBf16, X.as<uint16_t>(), simt::kBf16, W.p, Y.as<float>(), T, N, K, 0, nullptr); }
             else sgemm(Xf.as<float>(), Wf.as<float>(), Y.as<float>(), T, N, K);
             CK(cudaDeviceSynchronize());
             ys.emplace_back((size_t) (T * N));
@@ -183,11 +183,28 @@ int parity() {
                     (long long) K, vb, host_bad, diff(ys[3], ys[0]).rel);
         bad += vb != 0 || host_bad != 0;
     }
+    simt::set_narrow(true);
     std::printf(bad ? "PARITE: ECHEC (%d)\n" : "PARITE: OK\n", bad);
     return bad != 0;
 }
 
 int speed(int64_t T) {
+    {   // the hyper-connections' inject: 4 outputs of 8192 values, by the general kernel and by the narrow one
+        Dev X((size_t) (T * 8192 * 2)), W(4 * 8192 * 2), Y((size_t) (T * 4 * 4));
+        CK(cudaMemset(X.p, 0x3c, (size_t) (T * 8192 * 2))); CK(cudaMemset(W.p, 0x3c, 4 * 8192 * 2));
+        double best[2] = {1e9, 1e9};
+        for (int i = 0; i < 6; ++i)
+            for (int n = 0; n < 2; ++n) {
+                simt::set_narrow(n == 1); simt::set_variant(0);
+                CK(cudaDeviceSynchronize());
+                const auto a = std::chrono::steady_clock::now();
+                for (int q = 0; q < 10; ++q) simt::gemm(simt::kBf16, X.as<uint16_t>(), simt::kBf16, W.p, Y.as<float>(), T, 4, 8192, 0, nullptr);
+                CK(cudaDeviceSynchronize());
+                best[n] = std::min(best[n], std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 10);
+            }
+        simt::set_narrow(true);
+        std::printf("inject 8192 -> 4, T %lld : noyau general %.0f us, noyau etroit %.0f us\n", (long long) T, best[0], best[1]);
+    }
     struct S { const char* name; int type; int64_t N, K; };
     const S shapes[] = {{"attn_qkv  Q4_K ", 12, 8192, 2048}, {"attn_gate Q4_K ", 12, 4096, 2048}, {"ssm_out   Q5_K ", 13, 2048, 8192}, {"attn_q    IQ4_XS", 23, 8192, 2048}, {"partage   Q8_0 ", 8, 512, 2048}};
     std::mt19937 rng(7);

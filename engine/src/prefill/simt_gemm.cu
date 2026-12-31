@@ -148,6 +148,53 @@ __global__ void __launch_bounds__(THREADS, 2) gemm_kernel(const uint16_t* __rest
     }
 }
 
+// One to four outputs a token (the hyper-connections' inject, the shared expert's gate): the kernel above pays for 128 of them.  A thread is a token and reads its
+// activations itself, NC values a stage and one stage ahead; the weights go through shared memory.  The same chain of sums, so the same bits.
+constexpr int NW = 4, NC = 64;
+template <int XK, int WK>
+__global__ void __launch_bounds__(128, 4) narrow_kernel(const uint16_t* __restrict__ X, const void* __restrict__ W, int64_t w_stride,
+                                                        float* __restrict__ Y, int64_t ldy, int T, int N, int K) {
+    constexpr int WE = WK == kBf16 ? kBf16 : kF16;
+    __shared__ __align__(16) float sw[2][NC][NW];
+    const int tid = threadIdx.x, t = blockIdx.x * 128 + tid, wr = tid >> 3, wp = tid & 7;   // weight row and piece of eight this thread stages
+    const bool has = t < T, put = wr < NW;
+    uint4 x[2][NC / 8], w = make_uint4(0u, 0u, 0u, 0u);
+    const auto load = [&](int b, int k0) {
+        if (has)
+#pragma unroll
+            for (int i = 0; i < NC / 8; ++i) x[b][i] = fetch8<XK>(X, (int64_t) K * 2, t, k0 + 8 * i);
+        if (wr < N && put) w = fetch8<WK>(W, w_stride, wr, k0 + 8 * wp);
+    };
+    const auto store = [&](int b) {
+        if (put)
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sw[b][8 * wp + k][wr] = widen<WE>(half_of(w, k));
+    };
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const auto stage = [&](int b, int k0) {   // the sums of stage k0 (buffer b), the inputs of the next one on their way
+        if (k0 + NC < K) load(b ^ 1, k0 + NC);
+        __syncthreads();
+        if (k0 + NC < K) store(b ^ 1);
+#pragma unroll
+        for (int i = 0; i < NC / 8; ++i)
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float v = widen<XK>(half_of(x[b][i], k));
+                const float4 q = *reinterpret_cast<const float4*>(sw[b][8 * i + k]);
+                a0 = fmaf(v, q.x, a0); a1 = fmaf(v, q.y, a1); a2 = fmaf(v, q.z, a2); a3 = fmaf(v, q.w, a3);
+            }
+    };
+    load(0, 0);
+    store(0);
+    for (int k0 = 0; k0 < K; k0 += 2 * NC) { stage(0, k0); stage(1, k0 + NC); }
+    if (!has) return;
+    float* y = Y + (int64_t) t * ldy;
+    y[0] = a0;
+    if (N > 1) y[1] = a1;
+    if (N > 2) y[2] = a2;
+    if (N > 3) y[3] = a3;
+}
+
 __global__ void add_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
@@ -159,11 +206,14 @@ __global__ void widen_kernel(const uint16_t* __restrict__ in, float* __restrict_
 
 std::atomic<uint64_t> g_launches{0};
 int g_variant = -1;
+bool g_narrow = true;
 
 template <int XK, int WK>
 void launch(const uint16_t* X, const void* W, int64_t w_stride, float* Y, int64_t ldy, int64_t T, int64_t N, int64_t K, cudaStream_t st) {
     const dim3 grid((unsigned) ((N + B - 1) / B), (unsigned) ((T + B - 1) / B));
-    switch (variant()) {
+    const bool narrow = N <= NW && K % (2 * NC) == 0 && g_narrow;
+    if (narrow) narrow_kernel<XK, WK><<<(unsigned) ((T + 127) / 128), 128, 0, st>>>(X, W, w_stride, Y, ldy, (int) T, (int) N, (int) K);
+    else switch (variant()) {
         case 1: gemm_kernel<XK, WK, 1><<<grid, THREADS, 0, st>>>(X, W, w_stride, Y, ldy, (int) T, (int) N, (int) K); break;
         case 2: gemm_kernel<XK, WK, 2><<<grid, THREADS, 0, st>>>(X, W, w_stride, Y, ldy, (int) T, (int) N, (int) K); break;
         default: gemm_kernel<XK, WK, 0><<<grid, THREADS, 0, st>>>(X, W, w_stride, Y, ldy, (int) T, (int) N, (int) K); break;
@@ -193,6 +243,7 @@ int variant() {
     return g_variant >= 0 ? g_variant : env;
 }
 void set_variant(int v) { g_variant = v; }
+void set_narrow(bool on) { g_narrow = on; }
 uint64_t launches() { return g_launches.load(std::memory_order_relaxed); }
 
 bool check_on() {
