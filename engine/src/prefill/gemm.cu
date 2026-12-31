@@ -2,6 +2,7 @@
 #include "strata/prefill/gemm.hpp"
 #if !defined(__HIPCC__)
 #include "dense_dp4a.cuh"
+#include "strata/prefill/simt_gemm.hpp"
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
@@ -1859,6 +1860,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         return;
     }
 #endif
+#if !defined(__HIPCC__)
+    if (simt::dense_mode() >= 2 && beta == 0.0f && ldx == 0 && N > 1 &&
+        simt::gemm(x_f16 ? simt::kF16 : simt::kBf16, X, simt::kBf16, W, Y, T, N, K, ldy, stream_)) return;
+#endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
@@ -2067,6 +2072,9 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
                     float beta, bool from_native) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if !defined(__HIPCC__)
+    if (simt::dense_mode() >= 2 && beta == 0.0f && simt::gemm(simt::kF16, X, simt::kF16, W, Y, T, N, K, ldy, stream_)) return;
+#endif
 #if defined(__HIPCC__)
     if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
@@ -2366,6 +2374,45 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 }
 #endif
 
+#if !defined(__HIPCC__)
+bool Gemm::simt_native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0) return true;
+    if (ldy <= 0) ldy = N;
+    if (simt::dense_mode() == 3) {
+        const bool packed = ggml_type == 8 && strata::kernels::native_q8_0_is_inplace(W_blocks);   // its blocks are gone
+        return !packed && simt::gemm(simt::kF16, X, ggml_type, W_blocks, Y, T, N, K, ldy, stream_);
+    }
+    if (simt::dense_mode() != 1) return false;   // 2: f16_impl, on the dequantized weight
+    // cublasSgemm on FP32 copies, all in the scratch: a slice of X, then a tile of W's rows as FP16 and as FP32
+    const int64_t x_rows = std::min<int64_t>(T, scratch_elems_ / 8 / K);
+    if (x_rows <= 0) return false;
+    int64_t w_rows = (scratch_elems_ - 2 * x_rows * K) / (3 * K);
+    if (w_rows < N) w_rows = w_rows / 128 * 128;
+    if (w_rows <= 0) return false;
+    w_rows = std::min(w_rows, N);
+    float* const xf = reinterpret_cast<float*>(scratch_);
+    float* const wf = xf + x_rows * K;
+    uint16_t* const w16 = scratch_ + 2 * (x_rows + w_rows) * K;
+    const float one = 1.0f, zero = 0.0f;
+    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+        const int64_t t = std::min(x_rows, T - t0);
+        simt::widen_f16(X + t0 * K, xf, t * K, stream_);
+        for (int64_t n0 = 0; n0 < N; n0 += w_rows) {
+            const int64_t n = std::min(w_rows, N - n0);
+            if (t0 == 0 || w_rows < N) {   // a weight that fits whole stays there for the next slices of X
+                strata::kernels::dequant_f16(ggml_type, W_blocks, n0, n, K, w16, stream_);
+                simt::widen_f16(w16, wf, n * K, stream_);
+            }
+            ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) t, (int) K, &one, wf, (int) K, xf, (int) K,
+                           &zero, Y + t0 * ldy + n0, (int) ldy), "cublasSgemm (STRATA_SIMT_DENSE=1)");
+        }
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) std::fprintf(stderr, "prefill gemm: dense products as cublasSgemm on FP32 copies (STRATA_SIMT_DENSE=1)\n");
+    return true;
+}
+#endif
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
 #ifdef STRATA_USE_HIP
@@ -2417,6 +2464,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
+    if (simt::dense_mode() > 0 && beta == 0.0f && !side_scratch_ && simt_native(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
     const bool q8_inplace = (ggml_type == 8) && strata::kernels::native_q8_0_is_inplace(W_blocks);
     if (!q8_inplace &&
         strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,

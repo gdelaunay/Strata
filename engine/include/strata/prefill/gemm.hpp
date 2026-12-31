@@ -240,6 +240,10 @@ private:
     int64_t tc_w_elems_ = 0;
     uint16_t* tc_x_ = nullptr;
     int64_t tc_x_elems_ = 0;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    /// STRATA_SIMT_DENSE (simt_gemm.hpp): native()'s product without tensor cores; false: nothing launched.
+    bool simt_native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+#endif
     bool native_mmq(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                     int64_t ldy);
     /// A padded X (ldx > K) that no kernel above took: its T rows copied to a contiguous FP16 buffer of stride K, grown
