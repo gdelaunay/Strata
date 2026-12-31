@@ -127,6 +127,13 @@ public:
     int64_t chunk() const;
     /// Streamed-KV staging capacity (in cells) of the layout currently carved (0 if non-streamed or full-context).
     int64_t kv_stage_cells() const;
+    /// STRATA_PF_LM_LOAN=1 (opt-in): a prompt of two chunks or more borrows, on top of its buffers, the room of a layer-major super-chunk as long
+    /// as the prompt (residual rows in VRAM), so STRATA_PREFILL_LAYER_MAJOR=1 reads every expert once.  The slots are refilled after the prompt.
+    static bool lm_loan();
+    /// The super-chunk such a loan is sized for: the prompt in whole chunks, at most STRATA_PREFILL_LM_TOKENS (0: no layer-major read).
+    static int64_t lm_loan_tokens(int64_t tokens, int64_t chunk);
+    static uint64_t lm_loan_bytes(int64_t S, int64_t T);
+    bool lm_loan_fits(int64_t S, int64_t T) const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;
     /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).

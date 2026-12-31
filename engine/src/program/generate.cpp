@@ -13540,6 +13540,10 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
         int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
 #endif  // STRATA_RTX30_CUDA
+        // STRATA_CACHE_LATE_MIB=N (opt-in): this machine's own figure for what is allocated after the cache, in place of 256 (a T1000 ended with
+        // ~200 MiB nothing ever used: runs-strata/2026-12-30-biopsie-decode).  --vram-reserve-mib is still kept free beside it.
+        if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_CACHE_LATE_MIB"); v != nullptr && v[0] != '\0')
+            late_mib = std::max<int64_t>(0, std::atoll(v));
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
@@ -32368,6 +32372,9 @@ int main(int argc, char** argv) {
                         ? std::min<int64_t>(o.max_context, kv_stage_end) : 0;
                     const bool kv_stage_ok = !part_kv_streamed || kv_stage_p == 0 ||
                                              p.sp->kv_stage_cells() >= kv_stage_p;
+                    // STRATA_PF_LM_LOAN: this request's super-chunk, borrowed with the buffers (0: none)
+                    const bool lm_loan = Prefill::lm_loan() && p.cache == &xcache && pf_parts.size() == 1 && !o.prefill_head_alias;
+                    const int64_t lm_have = lm_loan && !p.lent.empty() ? Prefill::lm_loan_tokens(tokens, p.lent_chunk) : 0;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, the prompt-sized KV stage, and (a fused layout) the tail
 #ifdef STRATA_RTX30_CUDA
@@ -32377,7 +32384,7 @@ int main(int argc, char** argv) {
                         if (kv_stage_ok && !rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                                                 : want <= p.lent_chunk)) continue;
 #else  // not STRATA_RTX30_CUDA: the base text
-                        if (kv_stage_ok && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                        if (kv_stage_ok && (lm_have == 0 || p.sp->lm_loan_fits(lm_have, p.lent_chunk)) && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                          : want <= p.lent_chunk)) continue;
 #endif  // STRATA_RTX30_CUDA
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
@@ -32434,6 +32441,21 @@ int main(int argc, char** argv) {
                             }
                         }
 #endif  // STRATA_RTX30_CUDA
+                        if (lm_loan && need_p > 0) {   // the largest super-chunk the lendable slots hold beside the buffers
+                            const uint64_t base_b = Prefill::bytes_needed(g, *p.ses, want_p, srcp != nullptr, tail_p, kv_stage_p);
+                            for (int64_t S = Prefill::lm_loan_tokens(tokens, want_p); S >= 2 * want_p; S -= want_p) {
+                                const int64_t need_lm = cache_slots_for(*p.cache, base_b + Prefill::lm_loan_bytes(S, want_p));
+                                if (need_lm < need_p || need_lm > lendable) continue;
+                                static int64_t said = -1;
+                                if (said != S) {
+                                    said = S;
+                                    std::fprintf(stderr, "strata serve: STRATA_PF_LM_LOAN: a super-chunk of %lld tokens borrowed with the prompt buffers "
+                                                         "(%lld cache slots instead of %lld)\n", (long long) S, (long long) need_lm, (long long) need_p);
+                                }
+                                need_p = need_lm;
+                                break;
+                            }
+                        }
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full) {

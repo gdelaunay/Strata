@@ -11723,6 +11723,25 @@ bool lm_i8_layer(int64_t l, bool group_scratch) {
 }
 }  // namespace
 
+bool Prefill::lm_loan() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_LM_LOAN"); return e != nullptr && e[0] == '1'; }();
+    return on && lm_env_explicit() && std::atoi(lm_env_text()) != 0;
+}
+int64_t Prefill::lm_loan_tokens(int64_t tokens, int64_t chunk) {
+    if (chunk <= 0 || tokens < 2 * chunk) return 0;
+    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : kLmDefaultTokens;
+    return std::min((tokens + chunk - 1) / chunk * chunk, std::max(want / chunk * chunk, 2 * chunk));
+}
+uint64_t Prefill::lm_loan_bytes(int64_t S, int64_t T) {   // with the int8 rows' buffer whichever kernel family reads them (the two are the same size)
+    return S <= 0 || T <= 0 ? 0 : lm_dev_bytes_calc(S, T, T * K, /*r_dev=*/true, /*fz=*/true, false, /*i8=*/true) + (1ull << 20);
+}
+bool Prefill::lm_loan_fits(int64_t S, int64_t T) const {
+    const Impl& m = *impl_;
+    if (!m.borrowed || m.borrow_base == nullptr) return false;
+    const uint64_t off = (m.borrow_used + 255u) & ~uint64_t(255u);
+    return m.borrow_cap > off && m.borrow_cap - off >= lm_loan_bytes(S, T) - (1ull << 20);
+}
+
 #ifdef STRATA_RTX30_CUDA
 void Prefill::set_rtx30_lm_auto(bool on) { g_rtx30_lm_auto.store(on, std::memory_order_relaxed); }
 bool Prefill::rtx30_lm_auto() { return g_rtx30_lm_auto.load(std::memory_order_relaxed); }
