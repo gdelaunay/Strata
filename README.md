@@ -99,9 +99,10 @@ Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\termin
 
 ## D. Points ouverts (2026-12-31)
 
-- **Test IQ3_XXS** (37,0 Go, téléchargé et vérifié) en dual vs IQ2_XXS : dek/s + qualité,
-  arbitrage Goulwen. Attention au fit : experts 30,5 GiB (vs 22,5) → vérifier la RAM libre
-  avant launch (pageable auto-dimensionné sur la RAM libre ; en dessous, débordement SSD).
+- **IQ3_XXS testé (2026-12-31 nuit)** : ne tient pas en RAM en dual (experts 30,5 GiB, ~5,6 Go en
+  débordement SSD) → décodé 19,4 tok/s vs 27,1 IQ2 (-28 %), prefill identique (33,8 vs 34,6).
+  Recommandation : rester sur IQ2_XXS. Détail : MESURES-STRATA du modèle, entrée « test comparatif IQ3 ».
+  Ré-ouverture possible si ~31 Go de RAM libre un jour ou arbitrage qualité.
 - **Limite connue mono** : prefill long avec le `pp_max=4096` par défaut (HIP) — chemin
   « borrow » pp-pool qui évince des slots à chaud → ULF 719 ; workaround validé
   `NCX_PP_CHUNK=0`. Le dual n'est pas concerné (`pp_begin` retourne `tmax` quand le peer
