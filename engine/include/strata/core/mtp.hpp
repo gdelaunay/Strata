@@ -26,6 +26,7 @@
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/mtp_stage.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
 
@@ -455,6 +456,9 @@ private:
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
+    void* experts_pin_ = nullptr;          ///< STRATA_MTP_EXPERTS_HOST: the pinned block experts_ is the device address of
+    strata::kernels::MtpStage stage_{};    ///< and its VRAM stage
+    bool experts_to_host(uint64_t bytes, std::string& err);
     void* experts_host_ = nullptr;
     uint64_t experts_host_bytes_ = 0;
     bool experts_lent_ = false;
