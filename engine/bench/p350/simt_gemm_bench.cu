@@ -145,6 +145,44 @@ int parity() {
                     (unsigned long long) (simt::launches() - l0), dc.bits, yc.size(), dc.rel, dcs.rel, ds.rel);
         bad += var_bad != 0 || host_bad != 0;
     }
+    // BF16 x BF16 (hyper-connections, router) and FP16 x BF16: against the host's sums and cublasSgemm
+    const int64_t bf[][3] = {{512, 256, 8192}, {512, 8192, 256}, {187, 256, 2048}, {130, 512, 2048}, {5, 24, 2048}};
+    for (const auto& s : bf) {
+        const int64_t T = s[0], N = s[1], K = s[2];
+        std::vector<float> xf((size_t) (T * K)), wf((size_t) (N * K));
+        std::vector<uint16_t> x(xf.size()), w(wf.size());
+        const auto to_bf = [&](std::vector<float>& f, std::vector<uint16_t>& b) {   // truncated: any BF16 value will do
+            for (size_t i = 0; i < f.size(); ++i) {
+                uint32_t u; f[i] = g(rng) * 0.05f; std::memcpy(&u, &f[i], 4); b[i] = (uint16_t) (u >> 16); u &= 0xffff0000u; std::memcpy(&f[i], &u, 4);
+            }
+        };
+        to_bf(xf, x); to_bf(wf, w);
+        Dev X(x.size() * 2), Xf(xf.size() * 4), W(w.size() * 2), Wf(wf.size() * 4), Y((size_t) (T * N * 4));
+        CK(cudaMemcpy(X.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(Xf.p, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(W.p, w.data(), w.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(Wf.p, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice));
+        std::vector<std::vector<float>> ys;
+        for (int v = 0; v < 4; ++v) {
+            CK(cudaMemset(Y.p, 0xff, (size_t) (T * N * 4)));
+            bool ok = true;
+            if (v < 3) { simt::set_variant(v); ok = simt::gemm(simt::kBf16, X.as<uint16_t>(), simt::kBf16, W.p, Y.as<float>(), T, N, K, 0, nullptr); }
+            else sgemm(Xf.as<float>(), Wf.as<float>(), Y.as<float>(), T, N, K);
+            CK(cudaDeviceSynchronize());
+            ys.emplace_back((size_t) (T * N));
+            CK(cudaMemcpy(ys.back().data(), Y.p, (size_t) (T * N * 4), cudaMemcpyDeviceToHost));
+            bad += !ok;
+        }
+        size_t host_bad = 0;
+        for (int q = 0; q < 200; ++q) {
+            const int64_t t = rng() % T, n = rng() % N;
+            float a = 0.0f;
+            for (int64_t k = 0; k < K; ++k) a = std::fma(xf[(size_t) (t * K + k)], wf[(size_t) (n * K + k)], a);
+            host_bad += std::memcmp(&a, &ys[0][(size_t) (t * N + n)], 4) != 0;
+        }
+        const size_t vb = diff(ys[0], ys[1]).bits + diff(ys[0], ys[2]).bits;
+        std::printf("BF16 T %3lld N %4lld K %4lld: variantes %zu bits differents, hote %zu/200 | contre cublasSgemm: ecart relatif %.2e\n", (long long) T, (long long) N,
+                    (long long) K, vb, host_bad, diff(ys[3], ys[0]).rel);
+        bad += vb != 0 || host_bad != 0;
+    }
     std::printf(bad ? "PARITE: ECHEC (%d)\n" : "PARITE: OK\n", bad);
     return bad != 0;
 }

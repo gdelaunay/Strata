@@ -18,6 +18,9 @@ namespace strata::prefill::simt {
 /// How a matrix is stored: a ggml type id (>= 0: quantized blocks) or one of these.
 inline constexpr int kF16 = -1, kBf16 = -2;
 
+/// STRATA_SIMT_PARTS: which products take the kernel in modes 2 and 3 (a mask; all by default) - one route at a time in tests.
+inline constexpr int kDense = 1, kBf16Products = 2, kF16Products = 4;   // GGUF weights | BF16 weights | FP16 weights (experts)
+int parts();
 int dense_mode();
 int variant();
 void set_variant(int v);   ///< tests and bench; -1: STRATA_SIMT_VARIANT
@@ -25,6 +28,11 @@ uint64_t launches();       ///< products run by this kernel: the proof of which 
 
 /// Y[T, N] (row stride ldy, 0 = N) = X[T, K] . W[N, K]^T.  False: nothing launched (no kernel for these formats or this shape).
 bool gemm(int x_kind, const uint16_t* X, int w_kind, const void* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream);
+
+/// STRATA_SIMT_CHECK=1 (diagnostic, slow): the caller runs each product by the original path too and hands both here; one line on stderr the
+/// first time a shape is seen and whenever its largest relative distance grows.
+bool check_on();
+void check(const char* route, const float* ours, const float* original, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream);
 
 /// n FP16 values to FP32.
 void widen_f16(const uint16_t* in, float* out, int64_t n, void* stream);

@@ -19,9 +19,14 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 namespace strata::prefill::simt {
 namespace {
@@ -175,12 +180,44 @@ int dense_mode() {
     static const int mode = env_int("STRATA_SIMT_DENSE", 0);
     return mode;
 }
+int parts() {
+    static const int mask = env_int("STRATA_SIMT_PARTS", kDense | kBf16Products | kF16Products);
+    return mask;
+}
 int variant() {
     static const int env = env_int("STRATA_SIMT_VARIANT", 0);
     return g_variant >= 0 ? g_variant : env;
 }
 void set_variant(int v) { g_variant = v; }
 uint64_t launches() { return g_launches.load(std::memory_order_relaxed); }
+
+bool check_on() {
+    static const bool on = env_int("STRATA_SIMT_CHECK", 0) != 0;
+    return on;
+}
+void check(const char* route, const float* ours, const float* original, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream) {
+    if (ldy <= 0) ldy = N;
+    const size_t n = (size_t) ((T - 1) * ldy + N);
+    std::vector<float> a(n), b(n);
+    cudaStreamSynchronize((cudaStream_t) stream);
+    if (cudaMemcpy(a.data(), ours, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess || cudaMemcpy(b.data(), original, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    double num = 0, den = 0;
+    size_t bits = 0;
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < N; ++i) {
+            const float x = a[(size_t) (t * ldy + i)], y = b[(size_t) (t * ldy + i)];
+            bits += std::memcmp(&x, &y, 4) != 0;
+            num += ((double) x - y) * ((double) x - y);
+            den += (double) y * y;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : num > 0 ? 1.0 : 0.0;
+    static std::map<std::string, double> worst;
+    const std::string key = std::string(route) + " N " + std::to_string(N) + " K " + std::to_string(K) + " T " + std::to_string(T);
+    const auto it = worst.find(key);
+    if (it != worst.end() && !(rel > it->second)) return;
+    worst[key] = rel;
+    std::fprintf(stderr, "simt check: %s ldy %lld: relative distance %.2e, %zu of %lld values differ\n", key.c_str(), (long long) ldy, rel, bits, (long long) (T * N));
+}
 
 void widen_f16(const uint16_t* in, float* out, int64_t n, void* stream) {
     if (n > 0) widen_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(in, out, n);

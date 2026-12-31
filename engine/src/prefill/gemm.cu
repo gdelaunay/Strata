@@ -1831,6 +1831,11 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if !defined(__HIPCC__)
+static thread_local bool g_simt_off = false;   // a STRATA_SIMT_CHECK product runs the original path
+template <typename Original>
+static void simt_check(const char* route, const float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream, Original&& original);
+#endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1861,8 +1866,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #if !defined(__HIPCC__)
-    if (simt::dense_mode() >= 2 && beta == 0.0f && ldx == 0 && N > 1 &&
-        simt::gemm(x_f16 ? simt::kF16 : simt::kBf16, X, simt::kBf16, W, Y, T, N, K, ldy, stream_)) return;
+    if (!g_simt_off && simt::dense_mode() >= 2 && (simt::parts() & simt::kBf16Products) && beta == 0.0f && ldx == 0 && N > 1 &&
+        simt::gemm(x_f16 ? simt::kF16 : simt::kBf16, X, simt::kBf16, W, Y, T, N, K, ldy, stream_)) {
+        if (simt::check_on()) simt_check("bf16", Y, T, N, K, ldy, stream_, [&](float* y) { bf16(X, W, y, T, N, K, ldy, beta, ldx, x_f16); });
+        return;
+    }
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -2073,7 +2081,13 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #if !defined(__HIPCC__)
-    if (simt::dense_mode() >= 2 && beta == 0.0f && simt::gemm(simt::kF16, X, simt::kF16, W, Y, T, N, K, ldy, stream_)) return;
+    // (a block is 128 tokens wide: the experts' small token groups, which come here one by one, stay with cuBLAS)
+    if (!g_simt_off && simt::dense_mode() >= 2 && beta == 0.0f &&
+        (from_native ? (simt::parts() & simt::kDense) != 0 : (simt::parts() & simt::kF16Products) != 0 && T >= 64) &&
+        simt::gemm(simt::kF16, X, simt::kF16, W, Y, T, N, K, ldy, stream_)) {
+        if (simt::check_on()) simt_check(from_native ? "dense" : "f16", Y, T, N, K, ldy, stream_, [&](float* y) { f16_impl(X, W, y, T, N, K, ldy, beta, from_native); });
+        return;
+    }
 #endif
 #if defined(__HIPCC__)
     if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
@@ -2375,6 +2389,17 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 #endif
 
 #if !defined(__HIPCC__)
+// STRATA_SIMT_CHECK: the same product by the original path into a buffer of its own, compared with `Y`.
+template <typename Original>
+static void simt_check(const char* route, const float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream, Original&& original) {
+    float* ref = nullptr;
+    if (cudaMalloc((void**) &ref, (size_t) (T * ldy) * 4) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    g_simt_off = true;
+    original(ref);
+    g_simt_off = false;
+    simt::check(route, Y, ref, T, N, K, ldy, stream);
+    cudaFree(ref);
+}
 bool Gemm::simt_native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
     if (T <= 0 || N <= 0) return true;
     if (ldy <= 0) ldy = N;
@@ -2464,7 +2489,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
-    if (simt::dense_mode() > 0 && beta == 0.0f && !side_scratch_ && simt_native(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (!g_simt_off && simt::dense_mode() > 0 && (simt::parts() & simt::kDense) && beta == 0.0f && !side_scratch_ &&
+        simt_native(X, ggml_type, W_blocks, Y, T, N, K, ldy)) {
+        if (simt::check_on()) simt_check("dense blocks", Y, T, N, K, ldy > 0 ? ldy : N, stream_, [&](float* y) { native(X, ggml_type, W_blocks, y, T, N, K, ldy, beta); });
+        return;
+    }
     const bool q8_inplace = (ggml_type == 8) && strata::kernels::native_q8_0_is_inplace(W_blocks);
     if (!q8_inplace &&
         strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
