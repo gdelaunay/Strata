@@ -4,7 +4,7 @@ Fork local de [Strata](https://github.com/Niko1221/Strata) — branche `local/op
 poussée sur origin (fork `gdelaunay/Strata`) avec go Goulwen — **jamais vers upstream**
 (Niko1221/Strata ; remote `upstream` en push DISABLED). Base : upstream/main `03bfd7fa6`
 (v0.2.47, engine 0.1.99, HIP). But : faire tourner NemoChonk-Nano-95B-A7B en **dual 2× GPU**
-sur le setup ci-dessous. Patchs locaux **opt-in** : le cap ne s'applique que si le peer est
+sur le setup ci-dessous. Patchs locaux **opt-in** : ils ne s'appliquent que si le peer est
 actif, défauts upstream préservés sinon.
 
 ## Setup cible
@@ -13,63 +13,80 @@ actif, défauts upstream préservés sinon.
 - **GPU** : 2× AMD RDNA2 **gfx1032** — RX 6600 8 Go (device HIP 0, écrans branchés) + RX 6600 XT 8 Go (device HIP 1)
 - **OS** : Windows, WDDM (driver 32.0.21045.35002) · stockage NVMe
 - **Modèle servi** : NemoChonk-Nano-95B-A7B-Preview GSQ-RCO **IQ2_XXS** (28,1 Go, 2,25 bpw,
-  experts 22,54 GiB), arch `nemochonk`, runtime **ncx** (`strata-nemochonk.exe`, cible CMake `ncx`).
+  experts 22,54 GiB, **quants mixtes par couche** : IQ2_XXS/IQ2_XS/IQ3_S/IQ3_XXS/IQ4_NL/I8),
+  arch `nemochonk`, runtime **ncx** (`strata-nemochonk.exe`, cible CMake `ncx`).
 
 ## A. Usage — profil de launch (config `strata-configs\nemochonk-8k.json`, port 18185)
 
 Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\terminal\current\strata.py serve --profile F:\Models\strata-configs\nemochonk-8k.json --port 18185`
 (même pattern que la prod Qwen4 ; HTTP/template/tokenizer côté terminal).
 
-- **Exe** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-41b5dabe3\strata-nemochonk.exe` (chemin direct).
+- **Exe** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-abdfe3967\strata-nemochonk.exe` (chemin direct).
 - **Args** : `--model <gguf IQ2_XXS> --ctx 8192 --peer-device 1 --peer-pool` ; env `HIP_VISIBLE_DEVICES="0,1"`.
 - **Tokenizer** : clé `tokenizer` obligatoire → `<dossier modèle>\tokenizer-serve` (généré au 1er start
   depuis `tekken.json` posé à côté du GGUF, sha256 pinné dans `nemochonk_family`).
 - **Empreinte mesurée** (ctx 8192, dual) : ~8 Go VRAM GPU0 + 6,4 Go VRAM GPU1 (peer pool) + 6 Go RAM
-  pinnée + ~6,6-7,2 Go RAM pageable + buffers → **prévoir ~15 Go de RAM libre au launch**.
+  pinnée + ~7-10 Go RAM pageable + buffers → **prévoir ~15 Go de RAM libre au launch**.
 
-**Perfs de référence** (smoke 2026-12-31, build `41b5dabe3`, dual, prompt 8 tok temp 0 — pas une
-campagne) : décodé **~15,4 tok/s** (`DONE 32 8 676.85 2083.47`), load ~35-40 s, cap appliqué
-(18,57 → 6,00 GiB). Mesures standard à conduire selon
-`Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PROTOCOLE-MESURES.md` (harnais adapté :
+**Perfs de référence** (smoke HTTP 2026-12-31, build `abdfe3967`, dual, prompt 23 tok temp 0
+effort low — pas une campagne) : décodé **24-27,5 tok/s** sur 97 tokens, prefill ~8-11 tok/s,
+load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
+`Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PROTOCOLE-MESURES.md` (harnais :
 `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/runs-strata/2026-12-31-nemochonk-mesure-standard-dual/`).
 
 ## B. Contenu du fork
 
-1 commit au-dessus de `03bfd7fa6` :
+2 commits de patch au-dessus de `03bfd7fa6` (+ commits de docs README) :
 
 - **`41b5dabe3` — cap du tier RAM pinné à 6 GiB quand le peer est actif** (`ncx_main.cu`,
-  `Engine::setup_experts()`, +16 lignes). Pourquoi : sous WDDM multi-adaptateurs, les pages
-  pinnées sont comptées/mappées **par adaptateur dont le contexte est initialisé** ; au-delà
-  d'un plafond cumulé (~16-18 GiB sur une machine 32 Go), le mapping DMA du 2e adaptateur échoue
+  `Engine::setup_experts()`). Pourquoi : sous WDDM multi-adaptateurs, les pages pinnées sont
+  comptées/mappées **par adaptateur dont le contexte est initialisé** ; au-delà d'un plafond
+  cumulé (~16-18 GiB sur une machine 32 Go), le mapping DMA du 2e adaptateur échoue
   silencieusement → `unspecified launch failure` (719) au premier H2D du peer. Mesuré sur
   2× RX 6600 8 Go (32 Go RAM), engine 0.1.99 : **dual OK jusqu'à 7 GiB pinnés, échec à 8 GiB** ;
   mono inchangé. Le cap (6 GiB, marge sous le seuil) ne s'applique que si le peer est actif,
   couvre `--ram-gib` auto et explicite, débordement → RAM pageable, override env
-  `NCX_PEER_PIN_CAP_GIB`. Validé : dual load+génération sur 2 cartes en config défaut, contrôle
-  mono inchangé. Détail mesures : `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/MESURES-STRATA.md`.
+  `NCX_PEER_PIN_CAP_GIB`.
+- **`abdfe3967` — pose les codecs IQ de la couche courante avant le dispatch peer**
+  (`ncx_main.cu`, site d'appel, +9 lignes). Pourquoi : les kernels IQ HIP choisissent leur
+  chemin de décodage via des globals hôte (`set_gguf_iq_layer_codes`) que `pool_group` pose
+  pour GPU0 **après** le dispatch peer, et que le dispatch ne posait jamais. Sur un GGUF à
+  quants **mixtes par couche**, GPU1 décodait chaque couche avec les codecs de la couche
+  précédente → lignes d'experts garbage → sortie dégénérée (« fu fu… ») dès le 1er token.
+  Diagnostic : mono propre (même avec 11,9 Go pageable), dual en boucle ; dual `NCX_HIP_IQ=0`
+  propre (les kernels génériques lisent les codecs par expert dans la table de descripteurs) ;
+  dual en boucle avec spec off, cap pinné 2 Go ou pool peer réduit à 239 experts. Le fix pose
+  les codecs de la couche avant `dispatch` (couvre `run_local`/EP-2 aussi) ; les pointeurs
+  colw2 étant des buffers device GPU0, le peer garde `nullptr` (W2 row-major depuis son shard).
+  Validé : dual HTTP propre sur 2 prompts, pool peer complet, chemin hipiq actif.
+  Détail mesures : `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/MESURES-STRATA.md`.
 
 ## C. Builds, pack déployé et rollback (état machine, 2026-12-31)
 
-- **Actif** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-41b5dabe3\` — `strata-nemochonk.exe`
-  (sha256 `e669bff216e78e27a210300828e468c7e6fcb44d4e62de2e199e3e983d482b1f`) + DLLs HIP/ROCm
-  (copiées de `C:\TheRock\build\bin`, même toolchain) + CRT MSVC + `BUILD.json` + README du pack.
-- **Build** : from-source du commit `41b5dabe3` — worktree détaché `F:\Models\_dl\strata-41b5dabe3\`,
-  recette `F:\Models\_dl\builds\strata-41b5dabe3-nemochonk-hip-gfx1032\run-fix.cmd`
-  (`NC_HIP_ARCH=gfx1032`, TheRock `C:\TheRock\build`, clang 24 ; recette générale :
+- **Actif** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-abdfe3967\` — `strata-nemochonk.exe`
+  (sha256 `1a6f17952fc10dd3d9223b89694396a4f3c85e615f99f073503c037bf4e7fc90`) + DLLs HIP/ROCm
+  + CRT MSVC + `BUILD.json` + README du pack.
+- **Build** : from-source du commit `abdfe3967` — worktree `F:\Models\_dl\strata-41b5dabe3\`
+  (branche `dev/nemochonk-peer-iq`), recette
+  `F:\Models\_dl\builds\strata-abdfe3967-nemochonk-hip-gfx1032\run-fix.cmd`
+  (`NC_HIP_ARCH=gfx1032`, TheRock `C:\TheRock\build`, clang 24, build 41/41 ; recette générale :
   `F:\Models\BUILD-STRATA.md` § « Recette engine nemochonk »).
-- **Rollback immédiat** : restaurer `strata-configs\nemochonk-8k.json.bak-20261231-mono-094`
-  (mono engine 0.1.94 sur XT, build `_dl\builds\strata-0d412b5e9-nemochonk-hip-gfx1032\`).
+- **Rollback immédiat** : pack précédent `nemochonk-0.1.99-gfx1032-41b5dabe3` (cap WDDM seul —
+  **dual défectueux en qualité**, mono OK) : repasser l'exe de `strata-configs\nemochonk-8k.json`
+  dessus (backup `nemochonk-8k.json.bak-20261231-dual-41b5dabe3`).
+- **Rollback mono 0.1.94** : restaurer `strata-configs\nemochonk-8k.json.bak-20261231-mono-094`
+  (build `_dl\builds\strata-0d412b5e9-nemochonk-hip-gfx1032\`).
 - Build candidat 0.1.99 **sans patch** : `_dl\builds\strata-03bfd7fa-nemochonk-hip-gfx1032\`
   (diagnostic ; le dual y crash au-delà de 7 GiB pinnés — ne pas servir en l'état).
 - Règle : ne jamais écraser un build existant, dossier séparé, l'ancien reste en rollback ;
   chaque build déployé correspond à un commit de cette branche.
 
-## D. Point ouvert bloquant (2026-12-31)
+## D. Points ouverts (2026-12-31)
 
-La **qualité de sortie de l'engine 0.1.99 sur gfx1032 est dégénérée** : sortie en boucle
-(« <unk> fu fu… », finish=length) y compris **en mono** et à temp 0, alors que l'engine 0.1.94
-donnait du texte correct sur le même prompt → **régression numérique 0.1.94 → 0.1.99 sur
-gfx1032, indépendante du dual et du cap**. Conséquence : les mesures de perf tant que la sortie
-boucle sont trompeuses (cache experts ~86 % de hit sur contenu répétitif → décodé gonflé).
-Chantier « parité / numéricité 0.1.99 gfx1032 » à mener **avant** les mesures standard.
-Piste notable : la ligne ARCH applique une table de tuning « RX 6700 XT gfx1031 » à du gfx1032.
+- **Mesures standard dual** (3 runs process frais, protocole PROTOCOLE-MESURES) : harnais à
+  finaliser puis campagne — voir § A.
+- **Test IQ3_XXS** (37,0 Go, téléchargé et vérifié) en dual vs IQ2_XXS : dek/s + qualité,
+  arbitrage Goulwen. Nécessite ~15 Go RAM libre comme en IQ2_XXS (experts 30,5 GiB → plus de
+  pageable ; à re-vérifier au fit).
+- Piste amont non testée : la ligne ARCH applique une table de tuning « RX 6700 XT gfx1031 »
+  à du gfx1032 (valide en mono et en dual après les 2 patchs, mais pas optimisée pour gfx1032).
