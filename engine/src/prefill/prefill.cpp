@@ -14286,7 +14286,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
-                        if (Xc > t0 && !lc->submit((int) c, t0, std::min(T, Xc - t0), m.mixed, lb.ids + t0 * K, lb.w + t0 * K, cs, err)) return false;
+                        if (Xc > t0 && !lc->submit((int) c, t0, std::min(T, Xc - t0), m.mixed, lb.ids + t0 * K, lb.w + t0 * K, acc, cs, err)) return false;
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
@@ -14316,7 +14316,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn, Xc)) return false;
+            if (!lm_experts(l, Sn, LmCpu::checking() ? 0 : Xc)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {   // every layer of the super-chunk is done: its tapped rows, in position order (DF-08)

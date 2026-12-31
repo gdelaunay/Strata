@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +54,8 @@ struct Slot {
     int64_t t0 = 0, n = 0;
     float* x = nullptr;
     bool done = false;
-    Clock::time_point t_done;
+    int64_t layer = 0;
+    std::vector<float> base;                                            // checking: the rows before any expert
 };
 
 }  // namespace
@@ -69,6 +71,7 @@ struct LmCpu::Impl {
     // the current layer (written while the worker is idle or on another copy: a job carries its own)
     struct Layer { kernels::cpu::NativeFmt f; std::vector<Blob> blob; };
     std::shared_ptr<Layer> layer;
+    int64_t layer_at = 0;
     struct Job { int c; std::shared_ptr<Layer> layer; };
     std::deque<Job> jobs;
     bool busy = false, stop = false;
@@ -212,7 +215,6 @@ void LmCpu::Impl::loop() {
             busy_ms += ms;
             did += s.n;
         }
-        s.t_done = Clock::now();
         s.done = true;
         busy = false;
         cv.notify_all();
@@ -222,6 +224,11 @@ void LmCpu::Impl::loop() {
 int64_t LmCpu::asked() {
     static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_LM_CPU"); return e != nullptr && cpu_ok() ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 0; }();
     return v;
+}
+
+bool LmCpu::checking() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_LM_CPU_CHECK"); return e != nullptr && e[0] == '1'; }();
+    return on;
 }
 
 LmCpu::LmCpu(kernels::cpu::ExpertPool* pool, int device) : p_(new Impl) {
@@ -303,14 +310,20 @@ int64_t LmCpu::begin_layer(int64_t l, int64_t tokens, int n_expert, const kernel
         if (b.p == nullptr) return 0;
     }
     m.layer = std::move(ly);
+    m.layer_at = l;
     return X;
 }
 
-bool LmCpu::submit(int c, int64_t t0, int64_t n, float* x, const int32_t* ids, const float* w, void* cs, std::string& err) {
+bool LmCpu::submit(int c, int64_t t0, int64_t n, float* x, const int32_t* ids, const float* w, const float* acc, void* cs, std::string& err) {
     Impl& m = *p_;
     Slot& s = m.slots[(size_t) c];
     const int64_t N = m.layer->f.n_embd;
-    s.t0 = t0; s.n = n; s.x = x; s.done = false;
+    s.t0 = t0; s.n = n; s.x = x; s.done = false; s.layer = m.layer_at;
+    if (checking()) {
+        s.base.resize((size_t) (n * N));
+        cudaMemcpyAsync(s.base.data(), acc, s.base.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+        cudaStreamSynchronize((cudaStream_t) cs);
+    }
     cudaError_t e = cudaEventRecord(s.ready, (cudaStream_t) cs);
     if (e == cudaSuccess) e = cudaStreamWaitEvent(m.down, s.ready, 0);
     if (e == cudaSuccess) e = cudaMemcpyAsync(m.x + t0 * N, x, (size_t) (n * N) * 4, cudaMemcpyDeviceToHost, m.down);
@@ -341,6 +354,17 @@ bool LmCpu::collect(int c, float* acc, void* cs, std::string& err) {
     const int64_t n = s.n * m.layer->f.n_embd;
     s.n = 0;
     if (const cudaError_t e = cudaStreamWaitEvent((cudaStream_t) cs, s.out, 0); e != cudaSuccess) { err = std::string("prefill (layer-major): the CPU's sums: ") + cudaGetErrorString(e); return false; }
+    if (checking()) {   // the card did these tokens too: what its experts added, against the CPU's sums
+        std::vector<float> card((size_t) n), cpu((size_t) n);
+        cudaMemcpyAsync(card.data(), acc, card.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+        cudaMemcpyAsync(cpu.data(), s.x, cpu.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+        cudaStreamSynchronize((cudaStream_t) cs);
+        double d = 0.0, a = 0.0;
+        for (size_t i = 0; i < card.size(); ++i) { const double v = (double) card[i] - s.base[i], e = cpu[i] - v; d += e * e; a += v * v; }
+        const double rel = a > 0.0 ? std::sqrt(d / a) : 0.0;
+        std::fprintf(stderr, "lm cpu check: layer %lld, sub-chunk %d, %lld tokens: relative distance to the card's %.2e\n", (long long) s.layer, c, (long long) (n / m.layer->f.n_embd), rel);
+        return true;
+    }
     simt::add_to(s.x, acc, n, cs);
     return true;
 }
