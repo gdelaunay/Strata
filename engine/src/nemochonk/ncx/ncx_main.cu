@@ -4131,6 +4131,22 @@ void Engine::setup_experts() {
             }
         }
 #endif
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Multi-adapter (peer) on WDDM: locked pages are mapped/accounted per initialized adapter, and past a
+        // cumulative ceiling (~16-18 GiB on a 32 GB host) the second adapter's DMA mappings fail silently ->
+        // ULF 719 on the peer's first H2D. Measured on 2x RX 6600 8 GB (32 GB RAM): dual OK up to 7 GiB
+        // pinned, fails at 8 GiB. Cap the pinned tier when the peer is active; overflow stays in pageable
+        // RAM. Override: NCX_PEER_PIN_CAP_GIB.
+        if (peer && ram_budget_gib > 0.0) {
+            const char* cap_env = std::getenv("NCX_PEER_PIN_CAP_GIB");
+            const double peer_cap_gib = cap_env ? std::atof(cap_env) : 6.0;
+            if (ram_budget_gib > peer_cap_gib) {
+                std::fprintf(stderr, "[ncx] peer multi-adapter WDDM: pinned RAM capped %.2f -> %.2f GiB (per-adapter locked-pages ceiling; overflow -> pageable RAM; override NCX_PEER_PIN_CAP_GIB)\n",
+                             ram_budget_gib, peer_cap_gib);
+                ram_budget_gib = peer_cap_gib;
+            }
+        }
+#endif
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
 #if defined(STRATA_USE_HIP)
