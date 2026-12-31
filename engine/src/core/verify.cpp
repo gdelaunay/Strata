@@ -4788,6 +4788,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n) &&
                                 (((uintptr_t) (hit_out_ + (size_t) tb * K * N) | (uintptr_t) (m_x_ + tb * N) | (uintptr_t) xm) & 15u) == 0;
         fused_tail_[grp] = fused_tail;
+        if (static bool said = false; fused_tail && !said) {
+            said = true;
+            std::fprintf(stderr, "strata: STRATA_FUSE_LAUNCHES=1: the doorbell carries the hits plan, one launch waits for the CPU's rows and combines them\n");
+        }
         if (fused_tail && !sh_fork && n > 1 && w_sgi == nullptr) w_sgi = v.get("ffn_gate_inp_shexp.weight");
         bool sg_ready = false;
         bool rsh_coop_done = false;
