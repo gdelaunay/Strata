@@ -19,15 +19,16 @@ Launch : `strata serve --profile <config>` (port 8081) ou via le proxy llama-swa
 - **Prefill** : `--prefill-pipe 768` + table rocBLAS (`STRATA_ROCBLAS_TUNING`, version-lockée rocBLAS 5.8.0.8faffed0f — à régénérer si la DLL change).
 - **KV** : `--kv int8`, kv-resident auto (16384) — agrandir la fenêtre ne paie pas.
 - **MTP** : `--layer-split 24`, vocab drafter FR 56k (`--mtp-draft-vocab`) + tête draft Q4 (`--mtp-q4 head`), `qwen4_mtp_spec: 4`.
-- **Table PLE** : Q8_0 adoptée le 2026-12-31 (`--ple-gguf …ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf`, hash vérifié vs publication ISTA) ; BF16 conservée en rollback (hard link `00002-of-00002.gguf` intact). Détail : `MESURES-STRATA.md` § campagne 2026-12-31.
+- **Table PLE** : BF16 active (hard link `00002-of-00002.gguf`). Q8_0 testée le 2026-12-31 puis non retenue (arbitrage Goulwen : gain prefill modeste +2-5 % selon régime, décodé neutre dans le bruit) — fichier Q8 conservé, détail : `MESURES-STRATA.md` § campagne 2026-12-31.
 - **Envs de config** : `STRATA_GFX103_DEFAULTS=0`, `STRATA_GFX103_FAST_DEFAULTS=0`, `STRATA_KV_AUTO_RESIDENT=0`, `STRATA_IQ_SUB64=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_DROP_BF16=1`, `STRATA_TSUM=1` + les envs des patchs du fork et les envs upstream activés (section B) + args `--short-read 256 --lookup-max-t 8 --pipeline-windows 2`.
 
-**Perfs de référence** (profil actuel = table Q8_0 — mesure standard re-faite sur la config prod déployée, campagne `2026-12-31-qwen4-mesure-standard-q8`, 3/3 runs valides, spread cpu_eff 5,5 % stable ; détail : `MESURES-STRATA.md` § campagne 2026-12-31) :
+**Perfs de référence** (profil actuel = table BF16 — mesures du 2026-12-30, 3 runs valides chacune) :
 
-- **Mesure standard** (prompt 12 998 tokens, max_tokens 2000, temp 0) : prefill **1397,7 tok/s** (médiane, 1383,6-1405,1) · décodé brut **108,2 tok/s** (104,6-112,5) · p MTP 0,640 · ms/fen **22,12**. Comparaison A/B même session (campagne `2026-12-31-qwen4-ple-q8`) : vs contrôles BF16 (1358,2 / 98,9) → +2,9 % prefill, +9,4 % brut, acceptance non dégradée.
-- **Décode max / prefill max** : chiffres du profil précédent (table BF16, 2026-12-30) — normalisé 127,9 tok/s, prefill max 1756,5 tok/s ; à re-mesurer sous Q8 si besoin.
+- **Mesure standard** (prompt 12 998 tokens) : prefill **1382,7 tok/s** · décodé brut **112,4 tok/s** (normalisé ≈ 120,9) · ms/fen **21,96**.
+- **Décode max** (prompt court, 517 tokens) : normalisé **127,9 tok/s** (117,3-129,7) · brut 110,3 tok/s · p MTP 0,614 · ms/fen 21,23 — le contexte long coûte ≈ −5,5 % de décodé.
+- **Prefill max** (prompt 202 532 tokens) : **1756,5 tok/s** (1737,0-1757,7) · décodé à 200k : brut 78,5 tok/s (normalisé 88,3).
 
-Toute comparaison ultérieure se fait contre ces chiffres. Référence standard BF16 du 2026-12-30 (1382,7 / 112,4) conservée dans `MESURES-STRATA.md` et l'historique git.
+Toute comparaison ultérieure se fait contre ces chiffres. Campagne table Q8_0 du 2026-12-31 (testée puis non retenue, arbitrage Goulwen) : référence standard Q8 mesurée 1397,7 / 108,2 tok/s — détail et comparaison A/B dans `MESURES-STRATA.md` § campagne 2026-12-31.
 
 ## B. Contenu du fork
 
