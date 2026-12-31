@@ -27,6 +27,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_tu117.hpp"
 #include "strata/kernels/qwen4_sm120_ops.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -5593,6 +5594,7 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
+    if (dense_tu117_on() && dense_tu117_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_MMVQ_TU117
     if (q45_packed_mmvq_dispatch<true>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
 #ifdef STRATA_Q4_LITE
     if (qwen4_sm120_ops_enabled() &&
@@ -5815,6 +5817,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
 #if !defined(__HIPCC__)
+    if (dense_tu117_on() && dense_tu117_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_MMVQ_TU117
     if (iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
 #ifdef STRATA_Q4_LITE
     if (qwen4_sm120_ops_enabled() &&
@@ -5859,6 +5862,7 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
+    if (dense_tu117_on() && dense_tu117_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_MMVQ_TU117
     if (qwen4_sm120_ops_enabled() &&
         qwen4_sm120_try_dense_q4_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
@@ -7332,6 +7336,7 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
+    if (dense_tu117_on() && dense_tu117_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_MMVQ_TU117: the plain blocks
     if (ggml_type == 14 && q6_packed_mmvq_il(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
         return;
