@@ -46,6 +46,14 @@ public:
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
     int type() const { return type_; }
+    /// STRATA_HEAD_PLANES=1 (kernels/head_planes.hpp): rearranges the rows in place for the two-pass read.  weights() then no longer holds GGUF blocks, so
+    /// nothing else may read the head's rows.  False: not asked for or not possible, nothing changed.
+    bool to_planes();
+    bool planes() const { return planes_ != nullptr; }
+    /// The rows of each column the windows launched from now on leave exact; 0: every row.
+    void set_planes_k(int k) const;
+    /// One window's logits; `whole`: every row, whatever set_planes_k said.  T > 4 is always whole.
+    void planes_logits(const void* xq, float* logits, int T, bool whole, void* stream) const;
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
@@ -74,6 +82,8 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    void* planes_ = nullptr;   // the two-pass read's device state
+    int32_t *planes_k_ = nullptr, *planes_k_dev_ = nullptr;   // mapped: the host's value and its device address
 #ifdef STRATA_RTX30_CUDA
     mutable strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
 #else  // not STRATA_RTX30_CUDA: the base text

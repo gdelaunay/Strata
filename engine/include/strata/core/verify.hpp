@@ -946,6 +946,12 @@ private:
     const NativeHead* head_ = nullptr;
     mutable bool split_logits_materialized_ = false;
     void ensure_full_logits(int T, bool sync) const;
+    /// STRATA_HEAD_PLANES, before a window's launch: the logits its request can read (native_head.hpp set_planes_k).
+    void set_head_rows(int T, bool batch);
+    /// The logits the request's sampler reads: with head_top_ the window left them exact.
+    void ensure_sampler_logits(int T) const { if (!head_top_) ensure_full_logits(T, false); }
+    mutable bool head_top_ = false;     ///< this window's logits are exact for the best rows only; the others hold a value below them
+    mutable bool head_asked_ = false;   ///< every logit of the last window was read (log-probabilities): the next one computes them all at once
     int max_t_ = 0;
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections
     float* ple_val_ = nullptr;

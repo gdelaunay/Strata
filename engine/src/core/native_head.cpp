@@ -5,6 +5,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/head_planes.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -100,7 +101,7 @@ NativeHead::~NativeHead() {
 #ifdef STRATA_RTX30_CUDA
 bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     if (bitplane_ != nullptr) return true;
-    if (host_ != nullptr || weights_ == nullptr) return false;
+    if (host_ != nullptr || weights_ == nullptr || planes()) return false;
     if (!(type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14)) return false;
     if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) return false;
     const char* env_vh = std::getenv("STRATA_VHEAD_BITPLANE");
@@ -125,6 +126,17 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 
 #endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
+    if (planes_) {
+        ScopedDev on(device_);
+        const auto s = strata::kernels::head_planes_stats(planes_);
+        std::fprintf(stderr, "strata: STRATA_HEAD_PLANES: %lld windows read in two passes (%lld rows went on to the second, %lld were computed whole), "
+                             "%lld full products asked for, %lld taken because too many rows were left\n",
+                     (long long) s.two_pass, (long long) s.rows_bit1, (long long) s.rows_exact, (long long) s.full, (long long) s.fallback);
+        cudaFree(planes_);
+        cudaFreeHost(planes_k_);
+        planes_ = nullptr;
+        planes_k_ = planes_k_dev_ = nullptr;
+    }
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
@@ -427,7 +439,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr ||
+    if (is_split() || weights_ == nullptr || host_ != nullptr || planes() ||
         (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !deferred_q6_pack_) ||
         (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
     deferred_q6_pack_ = false;
@@ -450,6 +462,35 @@ bool NativeHead::to_host(std::string& err) {
     weights_ = dp;
     host_ = hp;
     return true;
+}
+
+bool NativeHead::to_planes() {
+    if (!strata::core::env_flag_is_exact_1(std::getenv("STRATA_HEAD_PLANES")) || planes()) return planes();
+    const auto no = [](const char* why) { std::fprintf(stderr, "strata: STRATA_HEAD_PLANES=1 is not used: %s\n", why); return false; };
+    if (!loaded() || host_ != nullptr || is_split()) return no("the head is not whole in one card's memory");
+    if (bitplane_ != nullptr || strata::kernels::native_q6_k_packed_enabled()) return no("the head already has another layout");
+    if (!strata::kernels::head_planes_supported(type_, n_in_, n_out_)) return no("it needs a Q6_K head of 2048 columns (CUDA)");
+    ScopedDev on(device_);
+    void *state = nullptr, *k = nullptr, *k_dev = nullptr;
+    if (cudaMalloc(&state, strata::kernels::head_planes_scratch_bytes(n_out_)) != cudaSuccess || cudaMallocHost(&k, sizeof(int32_t)) != cudaSuccess ||
+        cudaHostGetDevicePointer(&k_dev, k, 0) != cudaSuccess || !strata::kernels::head_planes_pack(weights_, n_in_, n_out_, state, nullptr)) {
+        (void) cudaGetLastError();
+        if (state) cudaFree(state);
+        if (k) cudaFreeHost(k);
+        return no("no memory left on the card");
+    }
+    planes_ = state;
+    planes_k_ = static_cast<int32_t*>(k);
+    planes_k_dev_ = static_cast<int32_t*>(k_dev);
+    set_planes_k(0);
+    std::fprintf(stderr, "strata: STRATA_HEAD_PLANES=1: the output head is read in two passes, 70%% of its bytes and then the rows in reach of the best "
+                         "(+%.1f MiB)\n", (double) strata::kernels::head_planes_scratch_bytes(n_out_) / 1048576.0);
+    return true;
+}
+void NativeHead::set_planes_k(int k) const { *static_cast<volatile int32_t*>(planes_k_) = k; }
+void NativeHead::planes_logits(const void* xq, float* logits, int T, bool whole, void* stream) const {
+    if (whole || T > strata::kernels::kHeadPlanesMaxT) strata::kernels::head_planes_full(weights_, xq, logits, n_out_, T, planes_, stream);
+    else strata::kernels::head_planes_top(weights_, xq, logits, n_out_, T, planes_k_dev_, planes_, stream);
 }
 
 void NativeHead::materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes) {
@@ -506,7 +547,8 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+            if (planes()) planes_logits(scratch_, logits, 1, /*whole=*/true, stream);
+            else strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
         }
     } catch (const std::exception& error) {
         err = std::string("native head launch: ") + error.what();

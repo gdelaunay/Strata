@@ -14455,6 +14455,8 @@ int main(int argc, char** argv) {
         const uint64_t pack_res_b = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
         native_dense.materialize_packed_decode(all_experts_res, pack_res_b);
         if (native_head.loaded()) native_head.materialize_packed_decode(all_experts_res, pack_res_b);
+        // STRATA_HEAD_PLANES: only where one verifier reads the head and nothing else reads its rows
+        if (o.mtp.empty() && !use_df2 && stages.empty() && o.batch <= 1 && o.peer_device < 0 && !o.prefill_head_alias) (void) native_head.to_planes();
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // integrated gfx11 (kfd_quiet.hpp, LOAD): the expert cache's GPU memory was just allocated (7.7 GiB on a 780M) and the kernel moves

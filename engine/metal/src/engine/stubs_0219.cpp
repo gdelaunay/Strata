@@ -10,6 +10,7 @@
 #include <string>
 
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/head_planes.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -29,6 +30,13 @@ BitplaneHeadHandle* vhead_bitplane_create(int, const void*, int, int, int) { ret
 void vhead_bitplane_destroy(BitplaneHeadHandle*) {}
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle*) { return 0; }
 bool vhead_bitplane_argmax(BitplaneHeadHandle*, const void*, int, int32_t*, void*, uint32_t*, int) { return false; }
+
+bool head_planes_supported(int, int, int) { return false; }
+size_t head_planes_scratch_bytes(int) { return 0; }
+bool head_planes_pack(void*, int, int, void*, void*) { return false; }
+void head_planes_top(const void*, const void*, float*, int, int, const int32_t*, void*, void*) {}
+void head_planes_full(const void*, const void*, float*, int, int, void*, void*) {}
+HeadPlanesStats head_planes_stats(const void*) { return {}; }
 
 unsigned* mk_counters_alloc() { return nullptr; }
 int mk_gdn_grid(int) { return 0; }
