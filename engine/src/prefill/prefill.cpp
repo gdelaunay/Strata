@@ -11667,6 +11667,17 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
 int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
+// STRATA_PF_LM_FUSE_WRITE=1: a half's hyper-connection write also makes the next half's norm where this path wrote R and read it back (the FFN half),
+// same bits; =2: and the next half's inject product, from the row being written (gr_write_norm_rs_inject).  With STRATA_PF_FUSE_COMBINE_WRITE=1 a block
+// takes a token and reads the half's output once instead of once a stream.
+int lm_fuse_write() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PF_LM_FUSE_WRITE"); const int n = e != nullptr ? std::atoi(e) : 0;
+        if (n > 0) std::fprintf(stderr, "strata prefill: STRATA_PF_LM_FUSE_WRITE=%d: layer-major: the hyper-connection writes make the next norm%s\n", n, n > 1 ? " and inject" : "");
+        return n;
+    }();
+    return v;
+}
 uint64_t lm_dev_bytes_calc(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz, bool q4s = false, bool i8 = false) {
     const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0) +
                          (q4s ? (uint64_t) N * 4 : 0);
@@ -13152,6 +13163,50 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ~CpuStop() { if (lc) lc->drain(); }   // an early return: nothing may write the super-chunk's rows after it
     } cpu_stop{lc};
 
+    // STRATA_PF_LM_PRESTAGE=1: a layer's first missing experts are copied while its attention halves run, in the order its groups read them: a super-chunk routes
+    // nearly every expert, and pinned ones waited for the routing, so the link was idle for most of the layer.  Tests: =2, from pageable
+    // RAM too; =3, nothing ahead.
+    // It also takes the whole staging buffer (32 slots, STRATA_PREFILL_STAGE_GRP): this walk used the ring's 8 at chunks of 512, so groups of 4 experts, not 16.
+    static const int pre_on = [] { const char* e = std::getenv("STRATA_PF_LM_PRESTAGE"); return e ? std::atoi(e) : 0; }();
+    const int lm_slots = pre_on > 0 && m.ring > 0 ? std::max(m.ring, m.slab ? STAGE_GRP : stage_slots((size_t) m.T)) : m.ring;
+    std::vector<int> pre_slot((size_t) NEr, -1);   // the layer's experts copied ahead: their ring slot, given in ring order from slot 0
+    std::vector<int32_t> pre_exp;
+    int64_t lm_ahead = 0;
+    int lm_ring = 0;
+    const auto lm_i8 = [&](int64_t l) {
+        return !(lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0)) && lb.i8_xq != nullptr && m.i8_rec != nullptr && m.ids_identity != nullptr && lm_i8_layer(l, m.group_cap > 0);
+    };
+    const auto lm_prestage = [&](int64_t l) {
+        std::fill(pre_slot.begin(), pre_slot.end(), -1);
+        pre_exp.clear();
+        if (pre_on <= 0 || pre_on == 3 || m.src == nullptr || m.ring <= 0 || !lm_i8(l)) return true;
+        const int n = std::min(lm_slots, std::max(stage_grp(), 64));   // lm_experts' stage_n for these layers
+        int kind = -1;
+        for (int32_t e = 0; e < NEr && (int) pre_exp.size() < n; ++e) {
+            if (m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0) continue;
+            const bool pinned = m.src->pinned(l, e);
+            if ((!pinned && pre_on < 2) || (kind >= 0 && kind != (int) pinned)) return true;   // the groups read the pinned ones first, then the stager's
+            kind = (int) pinned;
+            const uint8_t* b = m.src->blob_stable(l, e);
+            if (b == nullptr) return true;
+            const int sl = (int) pre_exp.size();
+            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            cudaMemcpyAsync(m.stage_dev[sl], b, expert_blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
+            cudaEventRecord(m.copied[sl], m.copy);
+            m.stage_live[sl] = true;
+            if (!pinned && pf_job[(size_t) e] >= 0) m.stager->skip(pf_job[(size_t) e]);
+            pre_slot[(size_t) e] = sl;
+            pre_exp.push_back(e);
+            ++lm_ahead;
+            ++stats_.experts_streamed;
+            ++stats_.experts_dma;
+            ++lm_streamed;
+            lm_bytes += (uint64_t) expert_blob_bytes(l, e);
+        }
+        lm_ring = n;
+        return true;
+    };
+
     // ---- one layer's experts over the super-chunk's Sn tokens, without the first Xc (the CPU's)
     auto lm_experts = [&](int64_t l, int64_t Sn, int64_t Xc) -> bool {
         const auto th0 = Clock::now();
@@ -13299,7 +13354,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool need_grp = q4s_l || fz_l || i8_l || group_lm;
         const int want_stage = q4s_l ? std::max(stage_grp(), 128)
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
-        const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
+        const int stage_n = m.ring > 0 ? std::min(lm_slots, want_stage) : (need_grp ? STAGE_GRP : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
         const int max_grp_staged = strata::core::lm_max_grp_staged(max_grp_exps, stage_n);
         struct Entry { int32_t e, r0, nr; };
@@ -13390,10 +13445,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             else last_ent.back() = j;
             ent_u[j] = last_ent.size() - 1;
         }
-        int stage_next = 0;
+        int stage_next = pre_exp.empty() ? 0 : (int) pre_exp.size() % stage_n;
+        // the slots copied ahead for an expert the routing left out: taken until the ring has passed them
+        std::vector<int> pre_dead;
+        size_t pre_passed = 0;
+        for (size_t i = 0; i < pre_exp.size(); ++i)
+            if (cnt[(size_t) pre_exp[i]] == 0) pre_dead.push_back((int) i);
+        if (pre_dead.size() == pre_exp.size()) { pre_dead.clear(); stage_next = 0; }
+        const auto pre_release = [&](size_t& pending, size_t j0, size_t j1) {   // a group's slots are given back: so are the left-out ones before its last
+            int at = -1;
+            for (size_t j = j0; j < j1; ++j)
+                if (stage_of[ent_u[j]] >= 0) at = std::max(at, pre_slot[(size_t) uniq[ent_u[j]]] >= 0 ? pre_slot[(size_t) uniq[ent_u[j]]] : (int) pre_exp.size());
+            while (pre_passed < pre_dead.size() && pre_dead[pre_passed] < at) { ++pre_passed; if (pending > 0) --pending; }
+        };
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
             if (resident(e)) return true;
+            if (pre_slot[(size_t) e] >= 0) { stage_of[u] = pre_slot[(size_t) e]; return true; }
             if (m.src == nullptr) { err = "prefill (layer-major): an expert is neither resident nor in a source"; return false; }
             const int sl = stage_next;
             stage_next = (stage_next + 1) % stage_n;
@@ -13429,7 +13497,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool stream_ahead = stream_ahead_enabled();
         const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
         const size_t max_pending = (size_t) stage_n;
-        size_t staged = 0, pending = 0, u = 0;
+        size_t staged = 0, pending = pre_dead.size(), u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
         int dq = -1;   // FP16 path: the dequant slot of the current expert
@@ -13671,6 +13739,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cudaEventRecord(m.used[rel], cs);
                     for (int i = 0; i < i8_nrel; ++i) m.used_of[i8_rel[i]] = rel;
                     if (pending >= (size_t) i8_nrel) pending -= (size_t) i8_nrel;
+                    if (!pre_dead.empty()) pre_release(pending, gp.j0, gp.j1);
                 }
                 i8_nrel = 0;
                 i8_wait = -1;
@@ -13812,6 +13881,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t kv_staged_end = -1;
             if (l < LE && !lm_prefetch(l)) return false;
             const int64_t Xc = lc != nullptr && l < LE && l < (int64_t) lay.fmt.size() ? lc->begin_layer(l, Sn, NEr, lay.fmt[(size_t) l], m.src) : 0;
+            if (l < LE) {
+                if (Xc < Sn || LmCpu::checking()) { if (!lm_prestage(l)) return false; }
+                else { std::fill(pre_slot.begin(), pre_slot.end(), -1); pre_exp.clear(); }
+            }
             // host mode: sub-chunk c's rows go up on the copy stream into buffer c % 2 (issued one sub-chunk ahead)
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
             auto issue_up = [&](int64_t c) {
@@ -13849,6 +13922,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 m.mixed = lb.mixed + t0 * N;
                 m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
+                bool normed = false, injected = false;   // the last write made this half's norm, and its inject
+                const auto write_norm = [&](const float* out, const core::LayerView& vw, const char* half_name) -> bool {
+                    const core::WeightRef* wnn = need(vw, (std::string(half_name) + "norm.weight").c_str(), err);
+                    if (!wnn) return false;
+                    if (lm_fuse_write() > 1 && T >= 64 && m.xn16_lo == nullptr) {
+                        const core::WeightRef* win = need(vw, (std::string(half_name) + "inject.weight").c_str(), err);
+                        if (!win) return false;
+                        injected = win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr && win->q8_scale == nullptr && win->ne0 == D && win->ne1 == HC &&
+                                   gr_write_norm_rs_inject(m.R, out, m.inj, HC, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16, m.inj, T, cs);
+                    }
+                    if (!injected) gr_write_norm_rs(m.R, out, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                    return normed = true;
+                };
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
                 if (l == 0) {
@@ -13899,7 +13985,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
                     if (lc != nullptr && !lc->collect((int) c, acc, cs, err)) return false;
-                    gr_write(m.R, acc, m.inj, HC, T, cs);
+                    pt.mark(kPfHcWrite, cs);
+                    if (lm_fuse_write() > 0 && l < LE && !gr_unfused() && !(l == 1 && ple_on) && !strata::kernels::cvec().covers(l - 1)) {
+                        if (!write_norm(acc, core::LayerView(*m.wt, l), "hc_attn_")) return false;
+                    } else {
+                        gr_write(m.R, acc, m.inj, HC, T, cs);
+                    }
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -14028,7 +14119,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         return false;
                     }
                 }
-                bool normed = false;
                 for (int half = 0; half < 2; ++half) {
                     // ---- the hyper-connection read of this half (run_impl's)
                     const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -14057,7 +14147,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
-                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
+                    if (!injected && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
+                    injected = false;
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
@@ -14295,18 +14386,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
-                    const core::WeightRef* wnn = nullptr;
-                    if (!gr_unfused()) {
-                        wnn = need(v, "hc_ffn_norm.weight", err);
-                        if (!wnn) return false;
-                    }
-                    if (wnn) {
-                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
-                        normed = true;
-                    } else {
-                        gr_write(m.R, m.bo, m.inj, HC, T, cs);
-                    }
+                    pt.mark(kPfHcWrite, cs);
+                    if (gr_unfused()) gr_write(m.R, m.bo, m.inj, HC, T, cs);
+                    else if (!write_norm(m.bo, v, "hc_ffn_")) return false;
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done
                     cudaEventRecord(lb.ev_done[c & 1], cs);
@@ -14370,6 +14452,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_i8, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
     if (lc != nullptr) std::fprintf(stderr, "strata prefill: %s\n", lc->report().c_str());
+    if (lm_ahead > 0) std::fprintf(stderr, "strata prefill: STRATA_PF_LM_PRESTAGE: %lld of the experts copied during the attention halves (a ring of %d)\n", (long long) lm_ahead, lm_ring);
     if (pt.on) {
         pt.fold();
         double total = 0.0;
