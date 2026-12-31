@@ -1,12 +1,12 @@
 # Strata — fork `local/opti`
 
-Fork local de [Strata](https://github.com/Niko1221/Strata) (upstream Niko1221) — branche `local/opti`, poussée sur origin (fork `gdelaunay/Strata`) avec go Goulwen — **jamais vers upstream** (remote `upstream` en push DISABLED). Base : tag `v0.2.42` (commit `64056e7d7`, engine 0.1.94, HIP). But : optimiser le moteur pour le setup ci-dessous. Tous les patchs sont **opt-in** : inactifs sans leur variable d'env `STRATA_*`, défauts upstream préservés.
+Fork local de [Strata](https://github.com/Niko1221/Strata) (upstream Niko1221) — branche `local/opti`, poussée sur origin (fork `gdelaunay/Strata`) avec go explicite — **jamais vers upstream** (remote `upstream` en push DISABLED). Base : tag `v0.2.42` (commit `64056e7d7`, engine 0.1.94, HIP). But : optimiser le moteur pour le setup ci-dessous. Tous les patchs sont **opt-in** : inactifs sans leur variable d'env `STRATA_*`, défauts upstream préservés.
 
 ## Setup cible
 
 - **CPU / RAM** : i7-10700K · 32 Go DDR4-2400
-- **GPU** : 2× AMD RDNA2 **gfx1032** — RX 6600 8 Go (device HIP 0, écrans branchés ; OC : power +20 %, mem 108 %, core 100 %, courbe ventilo) + RX 6600 XT 8 Go (device HIP 1, stock)
-- **OS** : Windows, WDDM (driver 32.0.21045.35002) · stockage NVMe
+- **GPU** : 2× AMD RDNA2 **gfx1032** — RX 6600 8 Go (device HIP 0) + RX 6600 XT 8 Go (device HIP 1)
+- **OS** : Windows, WDDM · stockage NVMe
 - **Modèle servi** : Qwen4-35B-A3B (GSQ-RCO IQ3_XXS), shape `q4_lite`, en dual 2× (`--gpu 0,1`). La shape `glimmer` (Muse) tourne sur un build upstream sans patch local.
 
 ## A. Usage — profil de prod
@@ -19,7 +19,7 @@ Launch : `strata serve --profile <config>` (port 8081) ou via le proxy llama-swa
 - **Prefill** : `--prefill-pipe 768` + table rocBLAS (`STRATA_ROCBLAS_TUNING`, version-lockée rocBLAS 5.8.0.8faffed0f — à régénérer si la DLL change).
 - **KV** : `--kv int8`, kv-resident auto (16384) — agrandir la fenêtre ne paie pas.
 - **MTP** : `--layer-split 24`, vocab drafter FR 56k (`--mtp-draft-vocab`) + tête draft Q4 (`--mtp-q4 head`), `qwen4_mtp_spec: 4`.
-- **Table PLE** : BF16 active (hard link `00002-of-00002.gguf`). Q8_0 testée le 2026-12-31 puis non retenue (arbitrage Goulwen : gain prefill modeste +2-5 % selon régime, décodé neutre dans le bruit) — fichier Q8 conservé, détail : `MESURES-STRATA.md` § campagne 2026-12-31.
+- **Table PLE** : BF16 active (hard link `00002-of-00002.gguf`). Q8_0 testée le 2026-12-31 puis non retenue (arbitrage utilisateur : gain prefill modeste +2-5 % selon régime, décodé neutre dans le bruit) — fichier Q8 conservé, détail : `MESURES-STRATA.md` § campagne 2026-12-31.
 - **Envs de config** : `STRATA_GFX103_DEFAULTS=0`, `STRATA_GFX103_FAST_DEFAULTS=0`, `STRATA_KV_AUTO_RESIDENT=0`, `STRATA_IQ_SUB64=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_DROP_BF16=1`, `STRATA_TSUM=1` + les envs des patchs du fork et les envs upstream activés (section B) + args `--short-read 256 --lookup-max-t 8 --pipeline-windows 2`.
 
 **Perfs de référence** (profil actuel = table BF16 — mesures du 2026-12-30, 3 runs valides chacune) :
@@ -28,7 +28,7 @@ Launch : `strata serve --profile <config>` (port 8081) ou via le proxy llama-swa
 - **Décode max** (prompt court, 517 tokens) : normalisé **127,9 tok/s** (117,3-129,7) · brut 110,3 tok/s · p MTP 0,614 · ms/fen 21,23 — le contexte long coûte ≈ −5,5 % de décodé.
 - **Prefill max** (prompt 202 532 tokens) : **1756,5 tok/s** (1737,0-1757,7) · décodé à 200k : brut 78,5 tok/s (normalisé 88,3).
 
-Toute comparaison ultérieure se fait contre ces chiffres. Campagne table Q8_0 du 2026-12-31 (testée puis non retenue, arbitrage Goulwen) : référence standard Q8 mesurée 1397,7 / 108,2 tok/s — détail et comparaison A/B dans `MESURES-STRATA.md` § campagne 2026-12-31.
+Toute comparaison ultérieure se fait contre ces chiffres. Campagne table Q8_0 du 2026-12-31 (testée puis non retenue, arbitrage utilisateur) : référence standard Q8 mesurée 1397,7 / 108,2 tok/s — détail et comparaison A/B dans `MESURES-STRATA.md` § campagne 2026-12-31.
 
 ## B. Contenu du fork
 
@@ -65,10 +65,10 @@ Le reste de l'historique du fork = patchs expérimentaux **écartés** (régress
 
 ## C. Engines déployés, pins et rollback (état machine, rév. 2026-12-31)
 
-**Sélecteur** : champ `engine.pinned` de `C:\Users\Goulwen\AppData\Local\Strata\components\shapes\<shape>\.updates\state.json`.
+**Sélecteur** : champ `engine.pinned` de `…\AppData\Local\Strata\components\shapes\<shape>\.updates\state.json`.
 `strata components engines` liste l'état, `strata components use <version>` change le pin,
 **`strata update` remet le newest en usage**. Shape glimmer : le CLI n'accepte pas `--family glimmer` —
-pin par édition de `state.json`. Aucun `use`/`update`/`remove` sans go explicite de Goulwen ; tout
+pin par édition de `state.json`. Aucun `use`/`update`/`remove` sans go explicite ; tout
 téléchargement d'engine aussi. Ne jamais écraser un build existant : dossier séparé, l'ancien reste
 en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `F:\Models\BUILD-STRATA.md`
 § « Déploiement d'un build local »). Commit Terminal ≠ commit engine.
@@ -77,7 +77,7 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 
 - Build `b8af74553` = tip de `local/opti` après fast-forward du 2026-12-30 (base `be44d0c60` + 24 commits
   `dev/long-run-2` : patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2`).
-  Déployé le 2026-12-30 (go Goulwen) : dir copié du pin `be44d0c60` + strata.exe du package mesuré ;
+  Déployé le 2026-12-30 (go explicite) : dir copié du pin `be44d0c60` + strata.exe du package mesuré ;
   DLLs/vision/device SHA-identiques ; manifest `engine-component.json` mis à jour, `ec.verify(full=True)` OK.
   **Pas de rebuild** : le fast-forward fait de `local/opti` la source exacte de l'artefact mesuré.
 - Activation : config `strata-configs\qwen4-256k.json` (22 envs + user_args `--short-read 256
@@ -108,11 +108,11 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
   binaire signé (A/B greedy 128 tokens). Le signé reste installé en rollback.
   Pack : `strata-packs\glimmer-0.1.94-gfx1032\` (README du pack).
 - Muse n'est plus servie par Strata en prod depuis le 2026-12-27 (llama.cpp via llama-swap, arbitrage
-  Goulwen) ; la config fallback `strata-configs\muse-48k.json` et le pack tokenizer
+  utilisateur) ; la config fallback `strata-configs\muse-48k.json` et le pack tokenizer
   `strata-packs\glimmer-gsq-rco-iq3_xxs\` ont été **supprimés le 2026-12-31** (inutilisés).
   Profil Muse actuel : `Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\docs\PROFIL-LLAMA.md`.
 
-### Emplacements disque (racine `C:\Users\Goulwen\AppData\Local\Strata\`)
+### Emplacements disque (racine `…\AppData\Local\Strata\`)
 
 - `components\engine\0.1.84-windows-x86_64-hip-rdna2\` (engine de base release 0.2.34, commit
   `debef41f5c88` — ne fait PAS tourner Qwen4) ; `components\shapes\q4_lite\engine\` (0.1.85-rdna2,
@@ -140,7 +140,7 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 | 0.1.94 q4_lite fork `c10c13c15` | commit `5bb4c246` (source prod + C10/C13) | pin actif du 2026-12-28 au 2026-12-29 → rollback de second niveau (dir intact) |
 | 0.1.94 glimmer from-source | tag `v0.2.42` = `64056e7d7`, moteur standalone | parité bit-exacte vs signé ; **pin actif shape glimmer** |
 | `be44d0c60` (ex-dev/long-run) | `local/opti` `7016f3425` + patchs P1/P3/P5/P6/P12/P13 + fix topo ; tip de `local/opti` du 2026-12-29 au 2026-12-30 | pin actif du 2026-12-29 au 2026-12-30 → **rollback immédiat** (dir intact) — combo mesuré +13,5 % (V1-V4), +24,4 % en config finale (série FIN) |
-| `b8af74553` (dev/long-run-2) | tip de `dev/long-run-2` : base `be44d0c60` + patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2` | **pin actif depuis le 2026-12-30** (profil 19 pistes + trio session + P37/P40 + patch serveur P22, arbitrages Goulwen) — déployé (fast-forward `local/opti` + dir + pin + config + smoke + mesure standard OK) |
+| `b8af74553` (dev/long-run-2) | tip de `dev/long-run-2` : base `be44d0c60` + patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2` | **pin actif depuis le 2026-12-30** (profil 19 pistes + trio session + P37/P40 + patch serveur P22, arbitrages utilisateur) — déployé (fast-forward `local/opti` + dir + pin + config + smoke + mesure standard OK) |
 | 0.1.99 ncx `41b5dabe3` (nemochonk) | upstream/main `03bfd7fa6` + patch cap WDDM ; branche `local/opti-nemochonk` | **actif nemochonk** (pack dédié) — voir le README de la branche `local/opti-nemochonk` ; point ouvert qualité 0.1.99/gfx1032 |
 
 ### Packs déployés (`F:\Models\strata-packs\` — binaires gitignorés, README/BUILD.json trackés)
@@ -175,8 +175,7 @@ mesures, renvois) : subsection « Moteur+machine — à reporter » de
 `Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PISTES-ECARTEES.md` (repo F:\Models).
 
 - **`STRATA_WIN_HIP_RISKY=1`** : ne pas tenter — débloque `--adapt-async`/`STRATA_ADAPT_OVERLAP`
-  refusés sur Windows HIP au prix d'un précédent GPU fault gfx1030 + reset pilote (event 4101),
-  écrans sur device 0.
+  refusés sur Windows HIP au prix d'un précédent GPU fault gfx1030 + reset pilote (event 4101).
 - **Réserve VRAM < 640 MiB** (`--vram-reserve-mib 512/320`, `STRATA_WDDM_VRAM_FLOOR=0`) : ne pas
   tester — 640 MiB = plancher de sécurité WDDM du moteur (`low_vram_rules.hpp`), en dessous
   Windows page la mémoire GPU vers la RAM.
