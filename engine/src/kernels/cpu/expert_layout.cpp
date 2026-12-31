@@ -1,5 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq_vbmi.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 
 #include <atomic>
@@ -50,6 +51,7 @@ bool cpu_gather_fast_here() { return false; }
 bool cpu_zen5_desktop() { return false; }
 bool cpu_avxvnni_ok() { return false; }
 bool cpu_vnni_ok() { return false; }
+bool iqv_cpu_ok() noexcept { return false; }
 std::string cpu_name() {
 #if defined(__APPLE__)
     return "unknown";   // as before: the Metal build's cpuid shim read all zeros
@@ -200,6 +202,15 @@ bool cpu_vnni_ok() {                                     // VNNI's dpbusd at all
         if (cpu_avx512_ok()) return true;
         const char* e = std::getenv("STRATA_VNNI_TIER");
         return e != nullptr && e[0] == '1';
+    }();
+    return ok;
+}
+
+bool iqv_cpu_ok() noexcept {   // iq_vbmi.cpp: cpu_avx512_ok() plus BMI2 (EBX bit 8) and GFNI (ECX bit 8)
+    static const bool ok = cpu_avx512_ok() && [] {
+        unsigned ebx = 0, ecx = 0;
+        isa_probe(ebx, ecx);
+        return ((ebx >> 8) & 1u) != 0 && ((ecx >> 8) & 1u) != 0;
     }();
     return ok;
 }

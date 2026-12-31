@@ -16,6 +16,9 @@
 #include "ggml-common.h"
 
 #include <immintrin.h>
+#if defined(STRATA_EMU512)
+#include "emu512.hpp"   // bench/p350/iqv_parity.cpp on a machine without AVX-512
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else

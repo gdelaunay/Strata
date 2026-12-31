@@ -6,6 +6,7 @@
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq_vbmi.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
@@ -200,6 +201,49 @@ bool iq512f_ok(int type) {
     }
     memo[type] = ok;
     return ok;
+}
+
+// STRATA_IQ_VBMI=1 (iq_vbmi.hpp): whether the VBMI rows take this type.  Checked once a type: the bits of this build's per-token dot, and of iq512_rows
+// in its order.  IQ1_M has no VBMI rows: its AVX-512 rows (iq512x_rows, ggml-cpu's dot too) take one token under the same switch.
+bool iqv_type(int type) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_IQ_VBMI"); return v != nullptr && v[0] == '1'; }() && iqv_cpu_ok();
+    if (!on || type < 0 || type >= 32 || !(iqv_supported(type) || type == 29)) return false;
+    static std::atomic<int> memo[32];   // 0: not checked, 1: yes, 2: no
+    int m = memo[type].load(std::memory_order_acquire);
+    if (m == 0) {
+        bool ok = type == 29 && x512_one_ok(29);
+        const Tr tr = traits(type), t8 = traits(kTQ8_K);
+        if (type != 29 && tr.has_dot() && t8.has_from_float()) {
+            constexpr int n = 2048, rows = 64, nt = 3;
+            const size_t rb = row_size_of(type, n), bb = rb / (n / 256);
+            std::vector<uint8_t> w((size_t) rows * rb), act((size_t) nt * row_size_of(kTQ8_K, n));
+            uint32_t seed = 90210u + (uint32_t) type;
+            auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+            for (auto& b : w) b = (uint8_t) rnd();
+            for (size_t b = 0; b < w.size(); b += bb) { w[b] = 0x66; w[b + 1] = 0x2e; }
+            std::vector<float> x(n), a((size_t) nt * rows), r((size_t) nt * rows);
+            const void* ap[nt];
+            float *pa[nt], *pr[nt];
+            for (int t = 0; t < nt; ++t) {
+                for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f;
+                uint8_t* q = &act[(size_t) t * row_size_of(kTQ8_K, n)];
+                t8.from_float(x.data(), q, n);
+                ap[t] = q; pa[t] = &a[(size_t) t * rows]; pr[t] = &r[(size_t) t * rows];
+            }
+            iqv_rows(type, false, w.data(), rb, n, ap, nt, pa, 0, rows);
+            for (int t = 0; t < nt; ++t) for (int k = 0; k < rows; ++k) tr.dot(n, &pr[t][k], w.data() + (size_t) k * rb, ap[t]);
+            ok = std::memcmp(a.data(), r.data(), a.size() * 4) == 0;
+            iqv_rows(type, true, w.data(), rb, n, ap, nt, pa, 0, rows);
+            iq512_rows(type, w.data(), rb, n, ap, nt, pr, 0, rows);
+            ok = ok && std::memcmp(a.data(), r.data(), a.size() * 4) == 0;
+        }
+        int none = 0;
+        if (memo[type].compare_exchange_strong(none, ok ? 1 : 2, std::memory_order_acq_rel))
+            std::fprintf(stderr, ok ? "strata: STRATA_IQ_VBMI=1: the CPU's expert rows of type %d use the VBMI kernel (same bits, checked)\n"
+                                    : "strata: STRATA_IQ_VBMI=1: the rows of type %d differ from this build's: not used\n", type);
+        m = ok ? 1 : 2;
+    }
+    return m == 1;
 }
 
 bool q50_512_ok() {
@@ -767,6 +811,29 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
+    if (f.tail_off == 0 && iqv_type(f.gu_type)) {   // the order each group size gets below: 16 lanes from mt_min tokens on, ggml-cpu's dot otherwise
+        const bool wide = nt >= mt_min && !singleton_iq && avx512 && iq512_supported(f.gu_type);
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = std::min(4, nt - t0);
+            float g[4][32], u[4][32];
+            float *gp[4], *up[4];
+            for (int c0 = r0; c0 < r1; c0 += 32) {
+                const int c1 = std::min(r1, c0 + 32);
+                const uint8_t *gr = blob + (size_t) c0 * f.gu_row, *ur = gr + f.up_off;
+                for (int t = 0; t < k; ++t) { gp[t] = g[t]; up[t] = u[t]; }
+                if (f.gu_type == 29) {
+                    iq512x_rows(29, gr, f.gu_row, (int) f.n_embd, act + t0, k, gp, 0, c1 - c0);
+                    iq512x_rows(29, ur, f.gu_row, (int) f.n_embd, act + t0, k, up, 0, c1 - c0);
+                } else {
+                    iqv_rows(f.gu_type, wide, gr, f.gu_row, (int) f.n_embd, act + t0, k, gp, 0, c1 - c0);
+                    iqv_rows(f.gu_type, wide, ur, f.gu_row, (int) f.n_embd, act + t0, k, up, 0, c1 - c0);
+                }
+                for (int t = 0; t < k; ++t)
+                    for (int r = c0; r < c1; ++r) ff[t0 + t][r] = (g[t][r - c0] / (1.f + std::exp(-g[t][r - c0]))) * u[t][r - c0];
+            }
+        }
+        return;
+    }
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
@@ -985,6 +1052,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             return;
         }
 #endif
+    }
+    if (f.tail_off == 0 && iqv_supported(f.d_type) && iqv_type(f.d_type)) {   // every group size runs ggml-cpu's order here
+        iqv_rows(f.d_type, false, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
     // R18: AVX-512 VNNI multi-token IQ down rows (IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S).
