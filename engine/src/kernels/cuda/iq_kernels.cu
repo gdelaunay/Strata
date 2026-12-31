@@ -7,6 +7,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
+#include "strata/kernels/vexp_tu117.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -11282,6 +11283,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+    if (vexp_tu117_on() && !g_grouped_v1 && g_exp_phase == 0 && g_exp_mode < 0) {   // STRATA_VEXP_TU117: small Turing cards, same bits
+        void *hits = nullptr, *mapped = nullptr;
+        (void) cudaGetSymbolAddress(&hits, g_decode_null_expert_hits);
+        (void) cudaGetSymbolAddress(&mapped, g_decode_null_expert_mapped);
+        if (vexp_tu117(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream,
+                       static_cast<unsigned*>(hits), static_cast<unsigned**>(mapped))) return;
+    }
+#endif
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
     if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
