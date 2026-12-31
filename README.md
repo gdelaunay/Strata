@@ -80,23 +80,23 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
   Déployé le 2026-12-30 (go explicite) : dir copié du pin `be44d0c60` + strata.exe du package mesuré ;
   DLLs/vision/device SHA-identiques ; manifest `engine-component.json` mis à jour, `ec.verify(full=True)` OK.
   **Pas de rebuild** : le fast-forward fait de `local/opti` la source exacte de l'artefact mesuré.
-- Activation : config `strata-configs\qwen4-256k.json` (22 envs + user_args `--short-read 256
+- Activation : config `Strata-configs\qwen4-256k.json` (22 envs + user_args `--short-read 256
   --lookup-max-t 8 --pipeline-windows 2`, liste et rôles : §A ci-dessus) + patch serveur P22 appliqué
   sur Control 0.1.94 (`components\control\0.1.94\serve`, backup `server.py.bak-avant-p22`).
 - Validation : smoke commande prod port 18184 + mesure standard 3/3 runs valides (2026-12-30) — perfs en §A.
 - **Rollback immédiat** = repinner `be44d0c60` (ci-dessous) + restaurer la config (backup
-  `strata-configs/qwen4-256k.json.bak-20261230-175934` ou historique git) + retirer le patch P22.
+  `Strata-configs/qwen4-256k.json.bak-20261230-175934` ou historique git) + retirer le patch P22.
 
 ### Rollback — q4_lite
 
 - `be44d0c60` (**rollback immédiat** depuis le 2026-12-30, pin du 2026-12-29, combo P1-P14) : dir intact —
-  remettre `engine.pinned` à son nom dans `state.json` + restaurer `strata-configs/qwen4-256k.json`
+  remettre `engine.pinned` à son nom dans `state.json` + restaurer `Strata-configs/qwen4-256k.json`
   (backup `.bak-20261230-175934` ou historique git) + retirer le patch serveur P22.
 - `c10c13c15` (rollback de second niveau, pin du 2026-12-28, fork `5bb4c246` = source prod + C10/C13) :
   dir intact — repinner + restaurer la config depuis l'historique git.
 - build « def0 » du 2026-12-25 = **build from-source 0.1.94 du tag `v0.2.42` (commit `64056e7d7`)**, déployé
   via commit `ad09d10` ; dir AppData `0.1.94-windows-x86_64-hip-local-q4lite` intact. Le pack
-  `strata-packs\qwen4-0.1.94-gfx1032-def0\` a été **supprimé le 2026-12-31** : aucune config ne le
+  `Strata-builds\qwen4-0.1.94-gfx1032-def0\` a été **supprimé le 2026-12-31** : aucune config ne le
   référençait (prod = `component:strata-q4-lite`, résolu via le pin AppData).
 - `0.1.85-windows-x86_64-hip-rdna2` (source `54bab029f2d7` = tag v0.2.35) reste installé ;
   0.1.87 (tag v0.2.36) = alternative de rollback documentée, bit-exact vs pin (+4-6 % prefill).
@@ -106,10 +106,10 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 - Build from-source 0.1.94 du moteur standalone `strata-glimmer` (même commit `64056e7d7`, gfx1032),
   pinné le 2026-12-25 soir par édition de `state.json`, **aucun patch local** — parité bit-exacte vs
   binaire signé (A/B greedy 128 tokens). Le signé reste installé en rollback.
-  Pack : `strata-packs\glimmer-0.1.94-gfx1032\` (README du pack).
+  Pack : `Strata-builds\glimmer-1.5-0.1.94-64056e7d\` (README du pack).
 - Muse n'est plus servie par Strata en prod depuis le 2026-12-27 (llama.cpp via llama-swap, arbitrage
-  utilisateur) ; la config fallback `strata-configs\muse-48k.json` et le pack tokenizer
-  `strata-packs\glimmer-gsq-rco-iq3_xxs\` ont été **supprimés le 2026-12-31** (inutilisés).
+  utilisateur) ; la config fallback `Strata-configs\muse-48k.json` et le pack tokenizer
+  `Strata-builds\glimmer-gsq-rco-iq3_xxs\` ont été **supprimés le 2026-12-31** (inutilisés).
   Profil Muse actuel : `Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\docs\PROFIL-LLAMA.md`.
 
 ### Emplacements disque (racine `…\AppData\Local\Strata\`)
@@ -141,14 +141,15 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 | 0.1.94 glimmer from-source | tag `v0.2.42` = `64056e7d7`, moteur standalone | parité bit-exacte vs signé ; **pin actif shape glimmer** |
 | `be44d0c60` (ex-dev/long-run) | `local/opti` `7016f3425` + patchs P1/P3/P5/P6/P12/P13 + fix topo ; tip de `local/opti` du 2026-12-29 au 2026-12-30 | pin actif du 2026-12-29 au 2026-12-30 → **rollback immédiat** (dir intact) — combo mesuré +13,5 % (V1-V4), +24,4 % en config finale (série FIN) |
 | `b8af74553` (dev/long-run-2) | tip de `dev/long-run-2` : base `be44d0c60` + patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2` | **pin actif depuis le 2026-12-30** (profil 19 pistes + trio session + P37/P40 + patch serveur P22, arbitrages utilisateur) — déployé (fast-forward `local/opti` + dir + pin + config + smoke + mesure standard OK) |
-| 0.1.99 ncx `41b5dabe3` (nemochonk) | upstream/main `03bfd7fa6` + patch cap WDDM ; branche `local/opti-nemochonk` | **actif nemochonk** (pack dédié) — voir le README de la branche `local/opti-nemochonk` ; point ouvert qualité 0.1.99/gfx1032 |
+| 0.1.99 ncx `2004f25bc` (nemochonk) | upstream/main `03bfd7fa6` + patchs cap WDDM, codecs IQ, scratch peer ; branche `local/opti-nemochonk` | **actif nemochonk** (pack dédié) — voir le README de la branche `local/opti-nemochonk` ; point ouvert qualité 0.1.99/gfx1032 |
 
-### Packs déployés (`F:\Models\strata-packs\` — binaires gitignorés, README/BUILD.json trackés)
+### Packs déployés (`F:\Models\Strata-builds\` — binaires gitignorés, README/BUILD.json trackés)
 
 - `qwen4-35b-a3b-gsq-rco-iq3_xxs\` : pack **runtime** Qwen4 (ce que le moteur charge au runtime via
   `--pack`) — prod Qwen4.
-- `glimmer-0.1.94-gfx1032\` : build from-source du moteur standalone `strata-glimmer` (pin shape glimmer).
-- `nemochonk-0.1.99-gfx1032-41b5dabe3\` : runtime ncx NemoChonk dual — état et doc sur la branche
+- `glimmer-1.5-0.1.94-64056e7d\` : build from-source du moteur standalone `strata-glimmer` (pin shape glimmer).
+- `nemochonk-nano-0.1.99-2004f25bc\` : runtime ncx NemoChonk — prod (config `Strata-configs\nemochonk-8k.json`) ; état et doc sur la branche
+  `local/opti-nemochonk` (README de cette branche).
   `local/opti-nemochonk` (README de cette branche).
 - Supprimés le 2026-12-31 : pack engine « def0 » `qwen4-0.1.94-gfx1032-def0\` (aucune config ne le
   référençait ; build = commit `64056e7d7`, déploiement `ad09d10`) et pack tokenizer
