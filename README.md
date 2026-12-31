@@ -22,9 +22,9 @@ Launch : `strata serve --profile <config>` (port 8081) ou via le proxy llama-swa
 - **Table PLE** : Q8_0 adoptée le 2026-12-31 (`--ple-gguf …ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf`, hash vérifié vs publication ISTA) ; BF16 conservée en rollback (hard link `00002-of-00002.gguf` intact). Détail : `MESURES-STRATA.md` § campagne 2026-12-31.
 - **Envs de config** : `STRATA_GFX103_DEFAULTS=0`, `STRATA_GFX103_FAST_DEFAULTS=0`, `STRATA_KV_AUTO_RESIDENT=0`, `STRATA_IQ_SUB64=1`, `STRATA_HC_Q8=1`, `STRATA_HC_Q8_DROP_BF16=1`, `STRATA_TSUM=1` + les envs des patchs du fork et les envs upstream activés (section B) + args `--short-read 256 --lookup-max-t 8 --pipeline-windows 2`.
 
-**Perfs de référence** (profil actuel = table Q8_0 — campagne 2026-12-31, runs valides garde-fou, même session A/B ; détail : `MESURES-STRATA.md` § campagne 2026-12-31) :
+**Perfs de référence** (profil actuel = table Q8_0 — mesure standard re-faite sur la config prod déployée, campagne `2026-12-31-qwen4-mesure-standard-q8`, 3/3 runs valides, spread cpu_eff 5,5 % stable ; détail : `MESURES-STRATA.md` § campagne 2026-12-31) :
 
-- **Mesure standard** (prompt 12 998 tokens) : prefill **1429,7 tok/s** (médiane, 1394,4-1449,2, n=4) · décodé brut **103,9 tok/s** (93,4-111,2) · p MTP 0,638 · ms/fen **23,43**. Vs table BF16 même session (n=3 : 1358,2 / 98,9) : **+5,3 % prefill, +5,1 % brut**, acceptance non dégradée.
+- **Mesure standard** (prompt 12 998 tokens, max_tokens 2000, temp 0) : prefill **1397,7 tok/s** (médiane, 1383,6-1405,1) · décodé brut **108,2 tok/s** (104,6-112,5) · p MTP 0,640 · ms/fen **22,12**. Comparaison A/B même session (campagne `2026-12-31-qwen4-ple-q8`) : vs contrôles BF16 (1358,2 / 98,9) → +2,9 % prefill, +9,4 % brut, acceptance non dégradée.
 - **Décode max / prefill max** : chiffres du profil précédent (table BF16, 2026-12-30) — normalisé 127,9 tok/s, prefill max 1756,5 tok/s ; à re-mesurer sous Q8 si besoin.
 
 Toute comparaison ultérieure se fait contre ces chiffres. Référence standard BF16 du 2026-12-30 (1382,7 / 112,4) conservée dans `MESURES-STRATA.md` et l'historique git.
