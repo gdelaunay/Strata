@@ -114,6 +114,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dense_tu117.cu
                           src/kernels/cuda/hc_tu117.cu
                           src/kernels/cuda/vexp_tu117.cu
+                          src/kernels/cuda/qattn_tu117.cu
                           src/kernels/cuda/dense_i8_tc.cu
                           src/kernels/cuda/r9700_suffix_sam.cu
                           src/kernels/ngram.cpp
