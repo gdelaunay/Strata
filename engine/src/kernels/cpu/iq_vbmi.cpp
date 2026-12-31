@@ -253,6 +253,7 @@ void rows_nt(int nt, const uint8_t* w, size_t rb, int n, const void* const* act,
         case 2: rows<TY, 2, WIDE>(w, rb, n, act, out, r0, r1); break;
         case 3: rows<TY, 3, WIDE>(w, rb, n, act, out, r0, r1); break;
         case 4: rows<TY, 4, WIDE>(w, rb, n, act, out, r0, r1); break;
+        case 8: rows<TY, 8, WIDE>(w, rb, n, act, out, r0, r1); break;   // the prompt's groups (STRATA_PF_LM_CPU): one decode for eight tokens
         default:
             for (int t = 0; t < nt; t += 4) rows_nt<TY, WIDE>(nt - t < 4 ? nt - t : 4, w, rb, n, act + t, out + t, r0, r1);
     }
