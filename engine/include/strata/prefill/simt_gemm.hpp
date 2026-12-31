@@ -36,5 +36,7 @@ void check(const char* route, const float* ours, const float* original, int64_t 
 
 /// n FP16 values to FP32.
 void widen_f16(const uint16_t* in, float* out, int64_t n, void* stream);
+/// y[i] += x[i], n values.
+void add_to(const float* x, float* y, int64_t n, void* stream);
 
 }  // namespace strata::prefill::simt

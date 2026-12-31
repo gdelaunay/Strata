@@ -148,6 +148,10 @@ __global__ void __launch_bounds__(THREADS, 2) gemm_kernel(const uint16_t* __rest
     }
 }
 
+__global__ void add_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
 __global__ void widen_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = widen<kF16>(in[i]);
@@ -221,6 +225,10 @@ void check(const char* route, const float* ours, const float* original, int64_t 
 
 void widen_f16(const uint16_t* in, float* out, int64_t n, void* stream) {
     if (n > 0) widen_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+}
+
+void add_to(const float* x, float* y, int64_t n, void* stream) {
+    if (n > 0) add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, y, n);
 }
 
 bool gemm(int x_kind, const uint16_t* X, int w_kind, const void* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream) {

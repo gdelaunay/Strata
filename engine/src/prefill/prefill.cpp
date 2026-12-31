@@ -8,6 +8,7 @@
 #include "../backends/cuda/schedule_scope.hpp"
 #include "../backends/cuda/startup.hpp"
 #endif
+#include "strata/prefill/lm_cpu.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/workspace_plan.hpp"
 #include "strata/prefill/dispatch_plan.hpp"
@@ -2249,6 +2250,7 @@ struct Prefill::Impl {
         // stream uploads the next one and downloads the last one while the compute stream works on this one
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
+        std::unique_ptr<LmCpu> cpu;          // STRATA_PF_LM_CPU: the first tokens' experts on the CPU
     } lm;
 };
 
@@ -13136,13 +13138,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most (STRATA_PF_GROUP_SCRATCH: the scratch's cap)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
 
-    // ---- one layer's experts over the super-chunk's Sn tokens
-    auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
+    // STRATA_PF_LM_CPU: the first tokens' experts on the CPU, while the card does the others'
+    LmCpu* lc = nullptr;
+    if (LmCpu::asked() > 0 && cpu_pool_ != nullptr && m.src != nullptr && lay.native && next_ == nullptr && LB == 0 && LE == L && K == 8 && g.n_embd == N) {
+        size_t most = 0;
+        for (const auto& sc : supers) most = std::max(most, sc.size());
+        if (!lb.cpu) lb.cpu = std::make_unique<LmCpu>(cpu_pool_, m.device);
+        if (lb.cpu->reserve(S, (int) most)) lc = lb.cpu.get();
+        else std::fprintf(stderr, "strata prefill: STRATA_PF_LM_CPU is not used: no RAM to pin\n");
+    }
+    struct CpuStop {
+        LmCpu* lc;
+        ~CpuStop() { if (lc) lc->drain(); }   // an early return: nothing may write the super-chunk's rows after it
+    } cpu_stop{lc};
+
+    // ---- one layer's experts over the super-chunk's Sn tokens, without the first Xc (the CPU's)
+    auto lm_experts = [&](int64_t l, int64_t Sn, int64_t Xc) -> bool {
         const auto th0 = Clock::now();
-        const int64_t rows = Sn * K;
+        const int64_t rows_all = Sn * K, skip = Xc * K, rows = rows_all - skip;
         int32_t* idsw = lb.idsw_host;
-        cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
-        cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(idsw, lb.ids, (size_t) rows_all * 4, cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(idsw + rows_all, lb.w, (size_t) rows_all * 4, cudaMemcpyDeviceToHost, cs);
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
         if (cudaStreamSynchronize(cs) != cudaSuccess) {
             err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
@@ -13152,15 +13168,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         pt.fold();
         ms_wait_a += ms_since(th0);
         const auto th1 = Clock::now();
-        const int32_t* ids_h = idsw;
-        const float* w_h = (const float*) (idsw + rows);
+        const int32_t* ids_h = idsw + skip;                                  // the card's rows
+        const float* w_h = (const float*) (idsw + rows_all) + skip;
         std::vector<int32_t> cnt((size_t) NEr, 0), off((size_t) NEr + 1, 0);
-        for (int64_t i = 0; i < rows; ++i) {
-            const int32_t e = ids_h[(size_t) i];
+        for (int64_t i = 0; i < rows_all; ++i) {
+            const int32_t e = idsw[(size_t) i];
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
-            ++cnt[(size_t) e];
+            if (i >= skip) ++cnt[(size_t) e];
         }
-        if (on_routes) on_routes(l, ids_h, rows);
+        if (on_routes) on_routes(l, idsw, rows_all);
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
 #if defined(STRATA_HAVE_Q4S)
@@ -13261,7 +13277,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             for (int64_t i = 0; i < rows; ++i) {
                 const int32_t e = ids_h[(size_t) i];
                 const int32_t p = fill[(size_t) e]++;
-                row_tok[p] = (int32_t) (i / K);
+                row_tok[p] = (int32_t) (Xc + i / K);
                 row_w[(size_t) p] = w_h[(size_t) i];
             }
         }
@@ -13790,6 +13806,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t kv_staged_seg = -1;
             int64_t kv_staged_end = -1;
             if (l < LE && !lm_prefetch(l)) return false;
+            const int64_t Xc = lc != nullptr && l < LE && l < (int64_t) lay.fmt.size() ? lc->begin_layer(l, Sn, NEr, lay.fmt[(size_t) l], m.src) : 0;
             // host mode: sub-chunk c's rows go up on the copy stream into buffer c % 2 (issued one sub-chunk ahead)
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
             auto issue_up = [&](int64_t c) {
@@ -13876,6 +13893,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
+                    if (lc != nullptr && !lc->collect((int) c, acc, cs, err)) return false;
                     gr_write(m.R, acc, m.inj, HC, T, cs);
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
@@ -14268,6 +14286,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
+                        if (Xc > t0 && !lc->submit((int) c, t0, std::min(T, Xc - t0), m.mixed, lb.ids + t0 * K, lb.w + t0 * K, cs, err)) return false;
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
@@ -14297,7 +14316,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn)) return false;
+            if (!lm_experts(l, Sn, Xc)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {   // every layer of the super-chunk is done: its tapped rows, in position order (DF-08)
@@ -14345,6 +14364,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                  lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_i8, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
+    if (lc != nullptr) std::fprintf(stderr, "strata prefill: %s\n", lc->report().c_str());
     if (pt.on) {
         pt.fold();
         double total = 0.0;
