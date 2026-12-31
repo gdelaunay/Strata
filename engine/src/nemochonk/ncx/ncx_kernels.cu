@@ -878,6 +878,7 @@ __global__ void k_f64_to_bf16(const double* __restrict__ src, __nv_bfloat16* __r
 #endif
 
 void (*g_probe)(const char*) = nullptr;
+bool g_ncx_peer_iq_launch = false;  // set by PeerExperts::dispatch around the peer's launch_expert_pairs (see ncx_hip_iq.cuh)
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only

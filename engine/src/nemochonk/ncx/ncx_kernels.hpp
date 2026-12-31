@@ -31,6 +31,7 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
                        cudaStream_t st);
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
 extern void (*g_probe)(const char*);
+extern bool g_ncx_peer_iq_launch;  // true around the peer card's expert launch: device-local IQ scratch (g_iq_grp, g_act_buf) is primary-only, the peer must not allocate/use it cross-device
 extern int g_expert_mode;
 extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as

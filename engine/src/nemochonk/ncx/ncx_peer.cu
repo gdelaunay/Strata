@@ -717,8 +717,10 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const float* 
     launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+      const bool was_peer_iq = g_ncx_peer_iq_launch; g_ncx_peer_iq_launch = true;  // device-local IQ scratch (g_iq_grp/g_act_buf/colw2) is primary-only
       set_expert_rows(T);
       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      g_ncx_peer_iq_launch = was_peer_iq;
       g_probe = pr_; }
     if (timing_) cudaEventRecord(tev1_[1][slot], s1_);
     if (p2p_) {
@@ -770,8 +772,10 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const float* 
     launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+      const bool was_peer_iq = g_ncx_peer_iq_launch; g_ncx_peer_iq_launch = true;  // device-local IQ scratch (g_iq_grp/g_act_buf/colw2) is primary-only
       set_expert_rows(T);
       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      g_ncx_peer_iq_launch = was_peer_iq;
       g_probe = pr_; }
     if (sum) k_peer_sum<<<T, 256, 0, s1_>>>(d_tab1_ + (size_t)slot * n_exp_, xs1_.y, d_ids1_, d_wts1_, 10, d_sum1_);
     if (timing_) cudaEventRecord(tev1_[1][slot], s1_);

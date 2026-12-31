@@ -2227,9 +2227,12 @@ inline bool try_launch_expert_pairs_iq_hip(
     const int c1 = g_iq_layer_c1;
     const int c2 = g_iq_layer_c2;
 
-    // Path A: Grouped Prefill (cur_T >= 32, full W1+W2 pass, sc.aq & sc.as available)
+    // Path A: Grouped Prefill (cur_T >= 32, full W1+W2 pass, sc.aq & sc.as available).
+    // g_iq_grp holds device-local buffers (cudaMalloc on the current device): a peer-card launch must not
+    // allocate/use/realloc them, or the primary would read/free the peer's pointers cross-device (crash on
+    // hosts without P2P). PeerExperts::dispatch sets g_ncx_peer_iq_launch around its launch_expert_pairs.
     static const int grp_env = std::getenv("NCX_HIP_IQ_GRP") ? std::atoi(std::getenv("NCX_HIP_IQ_GRP")) : 1;
-    if (grp_env != 0 && cur_T >= 32 && mode == 0 && sc.h != nullptr && sc.aq != nullptr && sc.as != nullptr &&
+    if (grp_env != 0 && !g_ncx_peer_iq_launch && cur_T >= 32 && mode == 0 && sc.h != nullptr && sc.aq != nullptr && sc.as != nullptr &&
         c1 != DC_Q4_K && c2 != DC_Q4_K) {
         const int gen = hip_grouped_arch_gen();
         if (gen == 11 || gen == 12) {
@@ -2319,7 +2322,7 @@ inline bool try_launch_expert_pairs_iq_hip(
         }
         if (g_probe) g_probe("x_w1");
         if (mode != 1) {
-            if (g_iq_layer_colw2 != nullptr && colw2::is_supported_code(c2)) {
+            if (!g_ncx_peer_iq_launch && g_iq_layer_colw2 != nullptr && colw2::is_supported_code(c2)) {
                 colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
             } else {
                 NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_dedup_one, tab, np, sc.h, sc.y, st);
@@ -2334,7 +2337,7 @@ inline bool try_launch_expert_pairs_iq_hip(
     static const int xpreq_env = std::getenv("NCX_HIP_XPREQ") ? std::atoi(std::getenv("NCX_HIP_XPREQ")) : -1;
     const bool xpreq_on = (xpreq_env >= 0) ? (xpreq_env != 0) : (hip_grouped_arch_gen() >= 12);
     if (mode != 2) {
-        if (xpreq_on && cur_T >= 1 && cur_T <= 8 && g_act_buf.zbq && g_act_buf.zbsc) {
+        if (!g_ncx_peer_iq_launch && xpreq_on && cur_T >= 1 && cur_T <= 8 && g_act_buf.zbq && g_act_buf.zbsc) {
             k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, g_act_buf.zbq, g_act_buf.zbsc);
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_one_preq, tab, d_ids, d_pairs, np, g_act_buf.zbq, g_act_buf.zbsc, K10, clamp_scale, sc.h, st);
         } else {
@@ -2343,8 +2346,8 @@ inline bool try_launch_expert_pairs_iq_hip(
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (g_act_buf.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, g_act_buf.w2_zstat);
-        if (g_iq_layer_colw2 != nullptr && cur_T <= 8 && colw2::is_supported_code(c2)) {
+        if (!g_ncx_peer_iq_launch && g_act_buf.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, g_act_buf.w2_zstat);
+        if (!g_ncx_peer_iq_launch && g_iq_layer_colw2 != nullptr && cur_T <= 8 && colw2::is_supported_code(c2)) {
             colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
         } else {
             NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_one, tab, d_ids, d_pairs, np, sc.h, sc.y, st);
