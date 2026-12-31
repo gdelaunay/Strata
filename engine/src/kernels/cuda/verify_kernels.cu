@@ -6,6 +6,7 @@
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/hit_balance.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/ar_router_exact.hpp"
 #include "strata/core/emulate.hpp"
@@ -4361,8 +4362,10 @@ template <int NT>
 __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restrict__ ids, int n, int k,
                                                         const int32_t* __restrict__ res, int n_expert,
                                                         const uint8_t* cache_base, const unsigned long long* slot_off,
-                                                        long long blob, int32_t* __restrict__ pl, long long capx) {
+                                                        long long blob, int32_t* __restrict__ pl, long long capx, strata::core::HitBalance hb) {
     constexpr int NW = NT / 32;
+    __shared__ int32_t s_miss[NW];   // STRATA_HIT_BALANCE: the distinct missing experts, and where the entries of the hits left to the CPU start
+    __shared__ int32_t s_cut;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
     __shared__ int32_t s_wsum[NW];
@@ -4373,11 +4376,17 @@ __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restric
     if (tid < n) {
         eid = ids[tid];
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        s_ids[tid] = slot >= 0 ? eid : -1;
+        s_ids[tid] = slot >= 0 ? eid : hb.miss > 0 && eid >= 0 && eid < n_expert ? -2 - eid : -1;
     } else {
         s_ids[tid] = -1;
     }
     __syncthreads();
+    if (hb.miss > 0) {
+        bool first_miss = s_ids[tid] < -1;
+        for (int j = 0; first_miss && j < tid; ++j) first_miss = s_ids[j] != s_ids[tid];
+        const uint32_t m = __ballot_sync(0xffffffffu, first_miss);
+        if ((tid & 31) == 0) s_miss[tid >> 5] = __popc(m);
+    }
 
     int first_j = tid;
     int rank_in_group = 0;
@@ -4414,6 +4423,13 @@ __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restric
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
+    int keep = 1 << 16;   // the groups of the plan the card computes: the others are its last ones
+    if (hb.miss > 0) {
+        int tot = 0, miss = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) { tot += s_wsum[w]; miss += s_miss[w]; }
+        keep = (tot & 0xffff) - strata::core::hits_to_cpu(hb, tot & 0xffff, miss);
+    }
 
     if (is_first) {
         int tot = s_excl[tid];
@@ -4423,6 +4439,7 @@ __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restric
         }
         const int grp_idx = tot & 0xffff;
         const int ent_start = tot >> 16;
+        if (grp_idx == keep) s_cut = ent_start;
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
@@ -4437,12 +4454,14 @@ __device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restric
         dst[out_idx] = tid;
         tok[out_idx] = tid / k;
     }
+    if (hb.miss > 0) __syncthreads();
     if (tid == 0) {
         int tot = 0;
 #pragma unroll
         for (int w = 0; w < NW; ++w) tot += s_wsum[w];
-        const int groups = tot & 0xffff;
-        const int entries = tot >> 16;
+        const bool cut = keep < (tot & 0xffff);
+        const int groups = cut ? keep : tot & 0xffff;
+        const int entries = cut ? s_cut : tot >> 16;
         start[groups] = entries;
         start2[0] = entries;
         counts[0] = groups;
@@ -4456,8 +4475,8 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
-    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+                                                                int32_t* __restrict__ pl, long long capx, strata::core::HitBalance hb) {
+    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, hb);
 }
 
 // STRATA_FUSE_LAUNCHES: doorbell_publish_res, then resident_hits_plan, in one launch
@@ -4467,9 +4486,9 @@ __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __r
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+                                                                int32_t* __restrict__ pl, long long capx, strata::core::HitBalance hb) {
     const int tid = threadIdx.x;
-    int any_miss = 0;
+    int any_miss = hb.miss > 0;   // the CPU may take cached experts too: it needs x whatever is missing
     if (tid < n) {
         const int32_t id = ids[tid];
         ids_out[tid] = id;
@@ -4486,7 +4505,7 @@ __global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __r
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
         __threadfence_system();
     }
-    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, hb);
 }
 
 template <int NT>
@@ -5383,8 +5402,9 @@ bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, 
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {
+    const strata::core::HitBalance hb = strata::core::hit_balance();
 #if !defined(__HIPCC__)
-    const int fast_mode = resident_plan_fast_mode();
+    const int fast_mode = hb.miss > 0 ? 0 : resident_plan_fast_mode();
     if (fast_mode && n_expert > 0 && n_expert <= 256 && n_entries >= 0 && n_entries <= 1280) {
         resident_plan_indexed_kernel<true><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0, nullptr, fast_mode);
         check("resident_hits_plan_indexed"); return;
@@ -5393,14 +5413,14 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             resident_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
-                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, hb);
         else {
             std::fprintf(stderr, "resident_hits_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
             std::exit(1);
         }
     } else {
         resident_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
-            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, hb);
     }
     check("resident_hits_plan");
 }
@@ -5412,7 +5432,8 @@ bool doorbell_hits_plan(const float* x, const int32_t* ids, int64_t nx, int n_en
         (((uintptr_t) x | (uintptr_t) x_out) & 15u) != 0)
         return false;
     doorbell_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
-        x, ids, (int) nx, n_entries, k, x_out, ids_out, d_seq, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+        x, ids, (int) nx, n_entries, k, x_out, ids_out, d_seq, res_layer, n_expert, cache_base, slot_off, blob, plan, capx,
+        strata::core::hit_balance());
     check("doorbell_hits_plan");
     return true;
 }

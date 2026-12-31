@@ -12,6 +12,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/core/hit_balance.hpp"
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -5060,6 +5061,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
 #endif
+            if (dev_hits && strata::core::hit_balance().miss > 0) layer_res = nullptr;   // the CPU may take cached experts: it needs x whatever is missing
             const bool bell_plan = fused_tail &&
                 doorbell_hits_plan(xm, ids_ + tb * K, (int64_t) n * N, n * (int) K, (int) K, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
                                    hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,

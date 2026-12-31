@@ -6,6 +6,7 @@
 #include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/hit_balance.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/page_cache_drop.hpp"
@@ -6218,6 +6219,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
+        // STRATA_HIT_BALANCE: the card's plan (resident_hits_plan_body) leaves its last cached experts to the CPU: the same ones here
+        int card_hits = nd;
+        if (const HitBalance& hb = hit_balance(); hb.miss > 0 && P.device_hits_only) {
+            int hits = 0, misses = 0;
+            for (int q = 0; q < nd; ++q)
+                if (const int32_t e = ids[distinct[q]]; e >= 0 && e < d.n_expert) (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ? hits : misses) += 1;
+            const int k_cpu = hits_to_cpu(hb, hits, misses);
+            card_hits = hits - k_cpu;
+            d.balanced_hits += k_cpu;
+        }
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
@@ -6265,6 +6276,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t slot = d.host_res[index];
                 if (reference && window.cpu(d.reference_hits[index])) {
                     kd = -1;
+                } else if (slot >= 0 && card_hits-- <= 0) {
+                    // left to the CPU: kind -1
                 } else if (slot >= 0) {
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]

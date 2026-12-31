@@ -39203,6 +39203,8 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (drive.d.balanced_hits > 0)
+                std::fprintf(stderr, "strata serve: STRATA_HIT_BALANCE: the CPU computed %lld cached experts since the start\n", (long long) drive.d.balanced_hits);
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -42206,6 +42208,8 @@ int main(int argc, char** argv) {
                         100.0 * (double) (drive.d.cache_admitted + drive.d.cache_hits > 0
                                               ? (double) xcache.resident() / (double) xcache.slots()
                                               : 0.0));
+            if (drive.d.balanced_hits > 0)
+                std::printf("%-24s %lld cached experts computed by the CPU\n", "  STRATA_HIT_BALANCE", (long long) drive.d.balanced_hits);
         }
         if (kvg.on)
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
