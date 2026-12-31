@@ -40,6 +40,7 @@ inline const HitBalance& hit_balance() {
             std::fprintf(stderr, "strata: STRATA_HIT_BALANCE=%s ignored: five times in ns, shared,fixed,hit,sync,miss\n", e);
             return HitBalance{};
         }
+        std::fprintf(stderr, "strata: STRATA_HIT_BALANCE=%s: cached experts go to the CPU where the card would finish last\n", e);
         return v;
     }();
     return b;
