@@ -116,6 +116,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_prompt_attn_simt.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/core/shared_idx_pool_contract.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
@@ -1412,6 +1413,19 @@ inline bool qsa_fuse_gate() {
 inline bool qsa_fuse_nr() {
     static const bool v = [] { const char* e = std::getenv("STRATA_QSA_FUSE_NR"); return !(e != nullptr && e[0] == '0'); }();
     return v;
+}
+// The chunk's attention: the FP32 kernels for cards without tensor cores (STRATA_SIMT_ATTN=1), else the tensor-core ones.
+inline bool prompt_attn(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const strata::kernels::QsaShapes& s, float* scratch, int64_t scratch_queries, float* attn, int64_t n_q, void* cs) {
+#if !defined(STRATA_GPU_METAL)
+    if (strata::kernels::simt_attn_on() &&
+        strata::kernels::qsa_prompt_attn_simt(q, pools, ids, steps, cap, s, scratch,
+                                              (uint64_t) scratch_queries * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), attn, n_q, cs))
+        return true;
+#else
+    (void) scratch; (void) scratch_queries;
+#endif
+    return strata::kernels::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, cs);
 }
 inline bool cvec_fuse() {
     static const bool v = [] { const char* e = std::getenv("STRATA_CVEC_FUSE"); return e && e[0] == '1'; }();
@@ -8059,8 +8073,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     constexpr bool rdna2_attn = false;
 #endif
-                    if (!gated && !pruned_rows && !rdna2_attn && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.attn, T, m.cs))) {
+                    if (!gated && !pruned_rows && !rdna2_attn && (old_attn || !prompt_attn(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                                                                                                              m.attn_batch, m.attn, T, m.cs))) {
                         bool pattn_done = false;
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (strata::kernels::pattn_mode() != 0) {
@@ -12742,7 +12756,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s,
                                                                                     m.Qf, m.attn_h, ld_a > 0 ? ld_a : ZV, sl.n, cs);
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s, m.attn, sl.n, cs))) {
+                    if (!gated && (old_attn || !prompt_attn(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s, m.attn_scratch, m.attn_batch, m.attn, sl.n, cs))) {
                         for (int64_t t0 = 0; t0 < sl.n; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, sl.n - t0);
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
@@ -14203,8 +14217,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                            m.attn, T, cs)))
+                        if (!gated && (old_attn || !prompt_attn(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn_batch, m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - q0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
