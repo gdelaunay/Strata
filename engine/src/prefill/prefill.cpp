@@ -13177,6 +13177,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (i >= skip) ++cnt[(size_t) e];
         }
         if (on_routes) on_routes(l, idsw, rows_all);
+        if (rows == 0) {   // STRATA_PF_LM_CPU took them all
+            m.stager->finish();
+            ms_experts += ms_since(th0);
+            return true;
+        }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
 #if defined(STRATA_HAVE_Q4S)

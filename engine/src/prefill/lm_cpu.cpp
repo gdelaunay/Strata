@@ -257,7 +257,7 @@ LmCpu::~LmCpu() {
 
 bool LmCpu::reserve(int64_t tokens, int subs) {
     Impl& m = *p_;
-    const int64_t N = kernels::cpu::expert_layout().native ? kernels::cpu::expert_layout().fmt[0].n_embd : 0, want = tokens - tokens / 4;   // at most three quarters go to the CPU
+    const int64_t N = kernels::cpu::expert_layout().native ? kernels::cpu::expert_layout().fmt[0].n_embd : 0, want = tokens;
     if (N <= 0 || N % 8 != 0 || want <= 0) return false;
     if (m.cap < want) {
         m.free_buffers();
@@ -302,7 +302,8 @@ int64_t LmCpu::begin_layer(int64_t l, int64_t tokens, int n_expert, const kernel
     if (src == nullptr || f.had_gu || f.had_d || f.tail_off != 0 || !kernels::cpu::rows32_ok(f.gu_type) || !kernels::cpu::rows32_ok(f.d_type) || f.n_embd % 256 != 0 || f.n_ff % 256 != 0) return 0;
     int64_t X = asked();
     if (X == 1) X = rate > 0.0 && m.layer_ms > 0.0 ? (int64_t) (m.eta * m.layer_ms * rate) : 128;
-    X = std::min({X, m.cap, tokens - tokens / 4}) & ~(int64_t) 15;
+    X = std::min(X, m.cap) & ~(int64_t) 15;
+    if (X + 32 > tokens) X = std::min(tokens, m.cap);   // every token: the card reads no expert of this layer
     if (X <= 0) return 0;
     auto ly = std::make_shared<Impl::Layer>();
     ly->f = f;
