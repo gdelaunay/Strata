@@ -113,6 +113,41 @@ template <int OP> void run_op(uint32_t* d, int sms, int cc) {
     std::printf("%-28s %8.3f Tmult/s\n", kNames[OP], lanes * kMacs[OP] / best / 1e12);
 }
 
+// shared memory read 16 bytes a lane, FP16 -> FP32 conversions, 32-bit shuffles: what feeds the registers of a tile kernel
+enum Feed { kShared128, kShared128Same, kCvt, kShfl };
+template <int F>
+__global__ void __launch_bounds__(THREADS) feed_kernel(uint32_t* out, uint32_t seed) {
+    __shared__ __align__(16) uint4 s[1024];
+    const uint32_t t = threadIdx.x;
+    for (uint32_t i = t; i < 1024; i += THREADS) s[i] = make_uint4(i, i + seed, i ^ 5u, i * 3u);
+    __syncthreads();
+    uint32_t a[4] = {t, t + 1, t + 2, seed}; float f[8] = {};
+    for (int l = 0; l < LOOPS / 4; ++l) {
+#pragma unroll
+        for (int u = 0; u < UNR; ++u) {
+            if constexpr (F == kShared128 || F == kShared128Same) {   // Same: every lane of a warp reads the same 16 bytes
+                const uint4 v = s[((F == kShared128 ? t : t >> 5) * 4 + (a[3] & 1u) + u * 17) & 1023];
+                a[0] ^= v.x; a[1] ^= v.y; a[2] ^= v.z; a[3] += v.w;
+            } else if constexpr (F == kCvt) {
+                keep(a[u & 3]); const float2 g = __half22float2(*reinterpret_cast<const __half2*>(&a[u & 3])); f[u & 7] += g.x; f[(u + 1) & 7] += g.y;
+            } else a[u & 3] = __shfl_xor_sync(0xffffffffu, a[u & 3], 1 + (u & 15));
+        }
+    }
+    uint32_t x = a[0] ^ a[1] ^ a[2] ^ a[3];
+    for (int i = 0; i < 8; ++i) x ^= __float_as_uint(f[i]);
+    if (x == 0x9E3779B9u) out[t] = x;
+}
+template <int F> void run_feed(const char* name, double per, const char* unit, uint32_t* d, int sms) {
+    const int blocks = sms * 4 * 4;
+    double best = 1e9;
+    for (int r = 0; r < 5; ++r) {
+        CK(cudaDeviceSynchronize()); const double t0 = now();
+        for (int k = 0; k < 4; ++k) feed_kernel<F><<<blocks, THREADS>>>(d, 2 + r);
+        CK(cudaDeviceSynchronize()); if (r) best = std::min(best, now() - t0);
+    }
+    std::printf("%-28s %8.1f %s\n", name, 4.0 * blocks * THREADS * (LOOPS / 4) * UNR * per / best / 1e9, unit);
+}
+
 __global__ void read_kernel(const uint4* __restrict__ p, size_t n, uint32_t* out) {
     uint32_t s = 0;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
@@ -138,6 +173,11 @@ int main() {
     run_op<kHfma2>(d, p.multiProcessorCount, cc); run_op<kDp4a>(d, p.multiProcessorCount, cc);
     run_op<kImad>(d, p.multiProcessorCount, cc); run_op<kMmaF16>(d, p.multiProcessorCount, cc);
     run_op<kMmaS8>(d, p.multiProcessorCount, cc);
+
+    run_feed<kShared128>("shared_read_128", 16, "GB/s", d, p.multiProcessorCount);
+    run_feed<kShared128Same>("shared_read_128_uniform", 16, "GB/s", d, p.multiProcessorCount);
+    run_feed<kCvt>("half_to_float", 2, "Gvalues/s", d, p.multiProcessorCount);
+    run_feed<kShfl>("shuffle_32", 1, "Gvalues/s", d, p.multiProcessorCount);
 
     size_t fr = 0, tot = 0; CK(cudaMemGetInfo(&fr, &tot));
     const size_t bytes = std::min<size_t>((fr / 2) & ~(size_t) 0xFFFFF, 1024ull << 20);
