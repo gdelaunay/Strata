@@ -21,22 +21,24 @@ actif, défauts upstream préservés sinon.
 Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\terminal\current\strata.py serve --profile F:\Models\strata-configs\nemochonk-8k.json --port 18185`
 (même pattern que la prod Qwen4 ; HTTP/template/tokenizer côté terminal).
 
-- **Exe** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-abdfe3967\strata-nemochonk.exe` (chemin direct).
+- **Exe** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-2004f25bc\strata-nemochonk.exe` (chemin direct).
 - **Args** : `--model <gguf IQ2_XXS> --ctx 8192 --peer-device 1 --peer-pool` ; env `HIP_VISIBLE_DEVICES="0,1"`.
 - **Tokenizer** : clé `tokenizer` obligatoire → `<dossier modèle>\tokenizer-serve` (généré au 1er start
   depuis `tekken.json` posé à côté du GGUF, sha256 pinné dans `nemochonk_family`).
 - **Empreinte mesurée** (ctx 8192, dual) : ~8 Go VRAM GPU0 + 6,4 Go VRAM GPU1 (peer pool) + 6 Go RAM
   pinnée + ~7-10 Go RAM pageable + buffers → **prévoir ~15 Go de RAM libre au launch**.
 
-**Perfs de référence** (smoke HTTP 2026-12-31, build `abdfe3967`, dual, prompt 23 tok temp 0
-effort low — pas une campagne) : décodé **24-27,5 tok/s** sur 97 tokens, prefill ~8-11 tok/s,
+**Perfs de référence** (smoke HTTP 2026-12-31, build `2004f25bc`, dual, temp 0 effort low —
+pas une campagne) : prompt court (23 tok) → décodé **24-27,5 tok/s** ; prompt long
+(5245 tok) → prefill **~33 tok/s à froid** (process frais), **~165 tok/s à pool chaud**
+(après une première requête qui a promu les experts chauds en VRAM), décodé **~24-26 tok/s**,
 load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
 `Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PROTOCOLE-MESURES.md` (harnais :
 `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/runs-strata/2026-12-31-nemochonk-mesure-standard-dual/`).
 
 ## B. Contenu du fork
 
-2 commits de patch au-dessus de `03bfd7fa6` (+ commits de docs README) :
+3 commits de patch au-dessus de `03bfd7fa6` (+ commits de docs README) :
 
 - **`41b5dabe3` — cap du tier RAM pinné à 6 GiB quand le peer est actif** (`ncx_main.cu`,
   `Engine::setup_experts()`). Pourquoi : sous WDDM multi-adaptateurs, les pages pinnées sont
@@ -60,20 +62,33 @@ load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
   colw2 étant des buffers device GPU0, le peer garde `nullptr` (W2 row-major depuis son shard).
   Validé : dual HTTP propre sur 2 prompts, pool peer complet, chemin hipiq actif.
   Détail mesures : `NemoChonk-Nano-95B-A7B-GSQ-RCO-GGUF/docs/MESURES-STRATA.md`.
+- **`2004f25bc` — garde le scratch IQ device-local hors du launch peer**
+  (`ncx_peer.cu` + `ncx_hip_iq.cuh` + `ncx_kernels.{hpp,cu}`, +15/-6 lignes). Pourquoi :
+  le chemin IQ HIP garde du scratch device dans des globals hôte — `g_iq_grp` (Path A
+  « grouped prefill », actif seulement à **T ≥ 32**), `g_act_buf` et les pointeurs colw2
+  (Path C), alloués par `cudaMalloc` sur le device courant. Le dispatch peer allouait
+  `g_iq_grp` sur GPU1 puis GPU0 lisait/réallouait/libérait ces pointeurs cross-device →
+  crash dur dans le thread DMA du runtime HIP ~2-3 s après le début d'un prefill long,
+  sur les hôtes sans P2P. En dessous de T=32 Path A ne s'active jamais (d'où l'invisibilité
+  sur prompts courts). Le fix pose `g_ncx_peer_iq_launch` autour du `launch_expert_pairs`
+  du peer (pattern save/restore de `g_probe`) et garde Path A, `g_act_buf` et colw2 dessus ;
+  le peer retombe sur le chemin single-pair. Path B (dédup) déjà par device, inchangé.
+  Validé : GEN direct 100 et 5245 tokens + HTTP prompt 5245 tokens, tous complets en dual
+  sans override d'env (avant : access violation ~2-3 s dans le prefill).
 
 ## C. Builds, pack déployé et rollback (état machine, 2026-12-31)
 
-- **Actif** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-abdfe3967\` — `strata-nemochonk.exe`
-  (sha256 `1a6f17952fc10dd3d9223b89694396a4f3c85e615f99f073503c037bf4e7fc90`) + DLLs HIP/ROCm
+- **Actif** : pack `F:\Models\strata-packs\nemochonk-0.1.99-gfx1032-2004f25bc\` — `strata-nemochonk.exe`
+  (sha256 `550c03e527bce8c2626987c64c7da00a395429c8b2ef4f33b158baf4bd0d429d`) + DLLs HIP/ROCm
   + CRT MSVC + `BUILD.json` + README du pack.
-- **Build** : from-source du commit `abdfe3967` — worktree `F:\Models\_dl\strata-41b5dabe3\`
+- **Build** : from-source du commit `2004f25bc` — worktree `F:\Models\_dl\strata-41b5dabe3\`
   (branche `dev/nemochonk-peer-iq`), recette
-  `F:\Models\_dl\builds\strata-abdfe3967-nemochonk-hip-gfx1032\run-fix.cmd`
+  `F:\Models\_dl\builds\strata-2004f25bc-nemochonk-hip-gfx1032\run-fix.cmd`
   (`NC_HIP_ARCH=gfx1032`, TheRock `C:\TheRock\build`, clang 24, build 41/41 ; recette générale :
   `F:\Models\BUILD-STRATA.md` § « Recette engine nemochonk »).
-- **Rollback immédiat** : pack précédent `nemochonk-0.1.99-gfx1032-41b5dabe3` (cap WDDM seul —
-  **dual défectueux en qualité**, mono OK) : repasser l'exe de `strata-configs\nemochonk-8k.json`
-  dessus (backup `nemochonk-8k.json.bak-20261231-dual-41b5dabe3`).
+- **Rollback immédiat** : pack `nemochonk-0.1.99-gfx1032-abdfe3967` (fix 1+2 — **prefill long
+   dual crashant**, prompts courts OK) : repasser l'exe de `strata-configs\nemochonk-8k.json`
+  dessus (backup `nemochonk-8k.json.bak-20261231-dual-abdfe3967`).
 - **Rollback mono 0.1.94** : restaurer `strata-configs\nemochonk-8k.json.bak-20261231-mono-094`
   (build `_dl\builds\strata-0d412b5e9-nemochonk-hip-gfx1032\`).
 - Build candidat 0.1.99 **sans patch** : `_dl\builds\strata-03bfd7fa-nemochonk-hip-gfx1032\`
@@ -83,10 +98,13 @@ load ~35-40 s, cache experts ~73 % de hit. Mesures standard à conduire selon
 
 ## D. Points ouverts (2026-12-31)
 
-- **Mesures standard dual** (3 runs process frais, protocole PROTOCOLE-MESURES) : harnais à
-  finaliser puis campagne — voir § A.
+- **Mesures standard dual** (3 runs process frais, protocole PROTOCOLE-MESURES) : campagne en
+  cours — voir § A.
 - **Test IQ3_XXS** (37,0 Go, téléchargé et vérifié) en dual vs IQ2_XXS : dek/s + qualité,
-  arbitrage Goulwen. Nécessite ~15 Go RAM libre comme en IQ2_XXS (experts 30,5 GiB → plus de
-  pageable ; à re-vérifier au fit).
+  arbitrage Goulwen.
+- **Limite connue mono** : prefill long avec le `pp_max=4096` par défaut (HIP) — chemin
+  « borrow » pp-pool qui évince des slots à chaud → ULF 719 ; workaround validé
+  `NCX_PP_CHUNK=0`. Le dual n'est pas concerné (`pp_begin` retourne `tmax` quand le peer
+  est actif). Root cause pas pinchée.
 - Piste amont non testée : la ligne ARCH applique une table de tuning « RX 6700 XT gfx1031 »
-  à du gfx1032 (valide en mono et en dual après les 2 patchs, mais pas optimisée pour gfx1032).
+  à du gfx1032 (valide en mono et en dual après les 3 patchs, mais pas optimisée pour gfx1032).
