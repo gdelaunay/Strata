@@ -1,6 +1,6 @@
-# Strata — fork `local/opti-nemochonk` (NemoChonk / Mistral 5 Nano Preview)
+# Strata — fork `local/fractal-nemochonk-nano` (NemoChonk / Mistral 5 Nano Preview)
 
-Fork local de [Strata](https://github.com/Niko1221/Strata) — branche `local/opti-nemochonk`,
+Fork local de [Strata](https://github.com/Niko1221/Strata) — branche `local/fractal-nemochonk-nano`,
 poussée sur origin (fork `gdelaunay/Strata`) avec go explicite — **jamais vers upstream**
 (Niko1221/Strata ; remote `upstream` en push DISABLED). Base : upstream/main `03bfd7fa6`
 (v0.2.47, engine 0.1.99, HIP). But : faire tourner NemoChonk-Nano-95B-A7B en **dual 2× GPU**
@@ -112,7 +112,7 @@ Launch : `…\AppData\Local\Strata\terminal\current\python\python.exe …\termin
 
 ## E. Verdicts moteur+machine (fractal) — ne pas retester sans justification nouvelle
 
-Copie de la section D du README de la branche `local/opti` — mêmes verdicts, valables pour toutes
+Copie de la section D du README de la branche `local/fractal-qwen4` — mêmes verdicts, valables pour toutes
 les branches Strata de cette machine. Sources complètes : subsection « Moteur+machine — à reporter »
 de `Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PISTES-ECARTEES.md` (repo F:\Models).
 
