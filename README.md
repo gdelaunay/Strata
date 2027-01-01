@@ -1,6 +1,6 @@
-# Strata — fork `local/opti`
+# Strata — fork `local/fractal-qwen4`
 
-Fork local de [Strata](https://github.com/Niko1221/Strata) (upstream Niko1221) — branche `local/opti`, poussée sur origin (fork `gdelaunay/Strata`) avec go explicite — **jamais vers upstream** (remote `upstream` en push DISABLED). Base : tag `v0.2.42` (commit `64056e7d7`, engine 0.1.94, HIP). But : optimiser le moteur pour le setup ci-dessous. Tous les patchs sont **opt-in** : inactifs sans leur variable d'env `STRATA_*`, défauts upstream préservés.
+Fork local de [Strata](https://github.com/Niko1221/Strata) (upstream Niko1221) — branche `local/fractal-qwen4`, poussée sur origin (fork `gdelaunay/Strata`) avec go explicite — **jamais vers upstream** (remote `upstream` en push DISABLED). Base : tag `v0.2.42` (commit `64056e7d7`, engine 0.1.94, HIP). But : optimiser le moteur pour le setup ci-dessous. Tous les patchs sont **opt-in** : inactifs sans leur variable d'env `STRATA_*`, défauts upstream préservés.
 
 ## Setup cible
 
@@ -75,11 +75,11 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 
 ### Actif — shape q4_lite (Qwen4) : `0.1.94-windows-x86_64-hip-local-q4lite-b8af74553`
 
-- Build `b8af74553` = tip de `local/opti` après fast-forward du 2026-12-30 (base `be44d0c60` + 24 commits
+- Build `b8af74553` = tip de `local/fractal-qwen4` après fast-forward du 2026-12-30 (base `be44d0c60` + 24 commits
   `dev/long-run-2` : patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2`).
   Déployé le 2026-12-30 (go explicite) : dir copié du pin `be44d0c60` + strata.exe du package mesuré ;
   DLLs/vision/device SHA-identiques ; manifest `engine-component.json` mis à jour, `ec.verify(full=True)` OK.
-  **Pas de rebuild** : le fast-forward fait de `local/opti` la source exacte de l'artefact mesuré.
+  **Pas de rebuild** : le fast-forward fait de `local/fractal-qwen4` la source exacte de l'artefact mesuré.
 - Activation : config `Strata-configs\qwen4-256k.json` (22 envs + user_args `--short-read 256
   --lookup-max-t 8 --pipeline-windows 2`, liste et rôles : §A ci-dessus) + patch serveur P22 appliqué
   sur Control 0.1.94 (`components\control\0.1.94\serve`, backup `server.py.bak-avant-p22`).
@@ -121,10 +121,12 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
   `components\control\0.1.94\`, ancien dans `terminal\0.1.85\`, backup
   `F:\Models\_dl\strata-control-backup-2026-12-25\` (l'engine 0.1.85 correspond au source `54bab029f2d7`).
 - Repo source `F:\Models\Strata` (submodule du repo parent, ne tourne jamais directement) :
-  branche `local/opti` = cette branche ; `local/opti-nemochonk` = fork NemoChonk (voir son README) ;
-  `port-qwen4-0.1.94` sur `64056e7d7` = tag v0.2.42 ; `dev/long-run`, `dev/long-run-2` (fusionnée dans
-  `local/opti` le 2026-12-30), `dev/nemochonk-dual` (dev nemochonk, fusionnée dans `local/opti-nemochonk`),
-  `benchmark/rx6600-qwen4-20261221` (`f02f1e83`), `archive/qwen4-experiments-2026-12-28` conservées.
+  branche `local/fractal-qwen4` = cette branche ; `local/fractal-nemochonk-nano` = fork NemoChonk (voir son README) ;
+  `local/fractal-glimmer-1.5` @ `64056e7d7` = pin source du build glimmer (aucun patch local) ;
+  `local/p350-qwen4` = branche Qwen4 de la machine p350 ; `port-qwen4-0.1.94` sur `64056e7d7` = tag v0.2.42 ;
+  `dev/long-run`, `dev/long-run-2` (fusionnée dans `local/fractal-qwen4` le 2026-12-30), `dev/nemochonk-dual` (dev nemochonk,
+  fusionnée dans `local/fractal-nemochonk-nano`), `benchmark/rx6600-qwen4-20261221` (`f02f1e83`),
+  `archive/qwen4-experiments-2026-12-28` conservées.
 
 ### Builds connus (historique des versions testées)
 
@@ -139,9 +141,9 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 | 0.1.94 q4_lite from-source « def0 » | tag `v0.2.42` = `64056e7d7`, TheRock local | validé bit-exact vs signé (511/511) ; déployé 2026-12-25 (commit `ad09d10`), remplacé comme pin actif le 2026-12-28 par `c10c13c15` ; pack supprimé 2026-12-31 |
 | 0.1.94 q4_lite fork `c10c13c15` | commit `5bb4c246` (source prod + C10/C13) | pin actif du 2026-12-28 au 2026-12-29 → rollback de second niveau (dir intact) |
 | 0.1.94 glimmer from-source | tag `v0.2.42` = `64056e7d7`, moteur standalone | parité bit-exacte vs signé ; **pin actif shape glimmer** |
-| `be44d0c60` (ex-dev/long-run) | `local/opti` `7016f3425` + patchs P1/P3/P5/P6/P12/P13 + fix topo ; tip de `local/opti` du 2026-12-29 au 2026-12-30 | pin actif du 2026-12-29 au 2026-12-30 → **rollback immédiat** (dir intact) — combo mesuré +13,5 % (V1-V4), +24,4 % en config finale (série FIN) |
-| `b8af74553` (dev/long-run-2) | tip de `dev/long-run-2` : base `be44d0c60` + patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2` | **pin actif depuis le 2026-12-30** (profil 19 pistes + trio session + P37/P40 + patch serveur P22, arbitrages utilisateur) — déployé (fast-forward `local/opti` + dir + pin + config + smoke + mesure standard OK) |
-| 0.1.99 ncx `2004f25bc` (nemochonk) | upstream/main `03bfd7fa6` + patchs cap WDDM, codecs IQ, scratch peer ; branche `local/opti-nemochonk` | **actif nemochonk** (pack dédié) — voir le README de la branche `local/opti-nemochonk` ; point ouvert qualité 0.1.99/gfx1032 |
+| `be44d0c60` (ex-dev/long-run) | `local/fractal-qwen4` `7016f3425` + patchs P1/P3/P5/P6/P12/P13 + fix topo ; tip de `local/fractal-qwen4` du 2026-12-29 au 2026-12-30 | pin actif du 2026-12-29 au 2026-12-30 → **rollback immédiat** (dir intact) — combo mesuré +13,5 % (V1-V4), +24,4 % en config finale (série FIN) |
+| `b8af74553` (dev/long-run-2) | tip de `dev/long-run-2` : base `be44d0c60` + patchs P15-P52 retenus + bancs ; package mesuré `_dl\builds\strata-long-run-2` | **pin actif depuis le 2026-12-30** (profil 19 pistes + trio session + P37/P40 + patch serveur P22, arbitrages utilisateur) — déployé (fast-forward `local/fractal-qwen4` + dir + pin + config + smoke + mesure standard OK) |
+| 0.1.99 ncx `2004f25bc` (nemochonk) | upstream/main `03bfd7fa6` + patchs cap WDDM, codecs IQ, scratch peer ; branche `local/fractal-nemochonk-nano` | **actif nemochonk** (pack dédié) — voir le README de la branche `local/fractal-nemochonk-nano` ; point ouvert qualité 0.1.99/gfx1032 |
 
 ### Packs déployés (`F:\Models\Strata-builds\` — binaires gitignorés, README/BUILD.json trackés)
 
@@ -149,8 +151,7 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
   `--pack`) — prod Qwen4.
 - `glimmer-1.5-0.1.94-64056e7d\` : build from-source du moteur standalone `strata-glimmer` (pin shape glimmer).
 - `nemochonk-nano-0.1.99-2004f25bc\` : runtime ncx NemoChonk — prod (config `Strata-configs\nemochonk-8k.json`) ; état et doc sur la branche
-  `local/opti-nemochonk` (README de cette branche).
-  `local/opti-nemochonk` (README de cette branche).
+  `local/fractal-nemochonk-nano` (README de cette branche).
 - Supprimés le 2026-12-31 : pack engine « def0 » `qwen4-0.1.94-gfx1032-def0\` (aucune config ne le
   référençait ; build = commit `64056e7d7`, déploiement `ad09d10`) et pack tokenizer
   `glimmer-gsq-rco-iq3_xxs\` (avec la config fallback `muse-48k.json`, inutilisée depuis le 2026-12-27).
@@ -163,7 +164,7 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
   Harnais : `_dl\strata-engine-tests\run_strata_custom094.py`, séquence A→B×2→A solo XT, pin de prod intact.
 - engine 0.1.94 glimmer (moteur standalone) : **parité bit-exacte vs le signé** (greedy 128 tokens).
 - engine 0.1.99 ncx nemochonk (commit `41b5dabe3`) : validation **fonctionnelle** dual 2 cartes
-  (load + génération HTTP, cap appliqué) — voir README `local/opti-nemochonk` ; **parité numérique
+  (load + génération HTTP, cap appliqué) — voir README `local/fractal-nemochonk-nano` ; **parité numérique
   vs 0.1.94 non établie → point ouvert bloquant** (sortie dégénérée sur gfx1032, aussi en mono).
 - Le non-déterminisme run-to-run de 0.1.94 est une propriété de la version, pas un défaut du build
   (B-m2/A-final divergent entre eux).
@@ -171,7 +172,7 @@ en rollback. Intégrité : manifest `engine-component.json` du dir (procédure `
 ## D. Verdicts moteur+machine (fractal) — ne pas retester sans justification nouvelle
 
 Condensé des verdicts engine+machine valables quel que soit le modèle servi par Strata sur cette
-machine (toutes branches : `local/opti`, `local/opti-nemochonk`). Sources complètes (preuves,
+machine (toutes branches : `local/fractal-qwen4`, `local/fractal-nemochonk-nano`, `local/fractal-glimmer-1.5`). Sources complètes (preuves,
 mesures, renvois) : subsection « Moteur+machine — à reporter » de
 `Qwen4-35B-A3B-GSQ-RCO-GGUF/docs/PISTES-ECARTEES.md` (repo F:\Models).
 
